@@ -1,0 +1,34 @@
+#!/usr/bin/env node
+/**
+ * stdio entry point: newline-delimited JSON-RPC on stdin/stdout.
+ * The API key comes from `--api-key <key>` or the AGENT_TOOLS_API_KEY
+ * environment variable. Without a key the server still answers
+ * initialize/tools/list, but every tools/call is rejected.
+ */
+import { createInterface } from "node:readline";
+import { McpServer } from "./server.js";
+
+export { McpServer, TOOLS, PROTOCOL_VERSION, SERVER_INFO, verifyApiKey } from "./server.js";
+export { AgentToolsEngine, EngineError, TASK_EVENTS } from "./engine.js";
+export type { Task, TaskState, TaskEvent, EscrowQuote, SettlementStatus } from "./engine.js";
+
+function apiKeyFromArgs(argv: string[]): string | undefined {
+  const i = argv.indexOf("--api-key");
+  if (i >= 0 && argv[i + 1]) return argv[i + 1];
+  return process.env.AGENT_TOOLS_API_KEY;
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  import.meta.url === new URL(`file://${process.argv[1]}`).href;
+
+if (isMain) {
+  const apiKey = apiKeyFromArgs(process.argv.slice(2));
+  const server = new McpServer(apiKey !== undefined ? { apiKey } : {});
+  const rl = createInterface({ input: process.stdin, terminal: false });
+  rl.on("line", (line) => {
+    if (line.trim() === "") return;
+    const response = server.handleLine(line);
+    if (response !== null) process.stdout.write(`${response}\n`);
+  });
+}
