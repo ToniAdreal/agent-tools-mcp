@@ -8,13 +8,24 @@
  * constant time against the key the server was constructed with; a
  * missing or wrong key returns a JSON-RPC error and the tool is not run.
  *
- * Error taxonomy (every error carries a named `data.code`):
+ * Every `tools/call` attempt is audited (see `audit.ts`): timestamp, key
+ * fingerprint (never the plaintext key), tool name, argument hash,
+ * classified outcome, and duration, kept in a bounded in-process ring and
+ * exportable as NDJSON. Authenticated calls pass a per-key token-bucket
+ * rate limiter before the tool runs; an over-limit call is rejected with
+ * `RATE_LIMITED` and never executes.
+ *
+ * Error taxonomy: every failure is classified into one of five categories
+ * (`AUTH_FAILED`, `UNKNOWN_TOOL`, `INVALID_ARGUMENTS`,
+ * `TOOL_EXECUTION_FAILED`, `RATE_LIMITED`; see `TOOL_ERROR_TAXONOMY` in
+ * `audit.ts` for the wire mapping) and carries a named `data.code`:
  * - JSON-RPC errors: PARSE_ERROR (-32700), INVALID_REQUEST (-32600),
  *   METHOD_NOT_FOUND (-32601), INVALID_PARAMS (-32602),
- *   UNAUTHORIZED (-32001), UNKNOWN_TOOL (-32002).
+ *   UNAUTHORIZED (-32001), UNKNOWN_TOOL (-32002), RATE_LIMITED (-32003).
  * - Tool execution errors (domain failures such as INVALID_TRANSITION or
  *   NOT_FOUND) follow MCP convention: a normal result with `isError: true`
- *   and the named code inside `structuredContent`.
+ *   and the named code plus `category: "TOOL_EXECUTION_FAILED"` inside
+ *   `structuredContent`.
  *
  * `handleLine` never throws: malformed input yields an error response,
  * not a crashed process.
@@ -22,9 +33,19 @@
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import { AgentToolsEngine, EngineError, TASK_EVENTS } from "./engine.js";
+import {
+  AuditLog,
+  TokenBucketRateLimiter,
+  fingerprintApiKey,
+  hashArguments,
+  type RateLimitOptions,
+  type ToolCallAuditRecord,
+  type ToolCallOutcome,
+  type ToolErrorCategory,
+} from "./audit.js";
 
 export const PROTOCOL_VERSION = "2024-11-05";
-export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.1.0" } as const;
+export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.2.0" } as const;
 
 type JsonRpcId = string | number | null;
 
@@ -117,8 +138,17 @@ function result(id: JsonRpcId, value: unknown): string {
   return JSON.stringify({ jsonrpc: "2.0", id, result: value });
 }
 
-function rpcError(id: JsonRpcId, code: number, name: string, message: string): string {
-  return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data: { code: name } } });
+function rpcError(
+  id: JsonRpcId,
+  code: number,
+  name: string,
+  message: string,
+  extra: { category?: ToolErrorCategory; retryAfterMs?: number } = {},
+): string {
+  const data: Record<string, unknown> = { code: name };
+  if (extra.category !== undefined) data.category = extra.category;
+  if (extra.retryAfterMs !== undefined) data.retryAfterMs = extra.retryAfterMs;
+  return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } });
 }
 
 function toolSuccess(payload: unknown): unknown {
@@ -132,7 +162,7 @@ function toolSuccess(payload: unknown): unknown {
 function toolError(code: string, message: string): unknown {
   return {
     content: [{ type: "text", text: `${code}: ${message}` }],
-    structuredContent: { error: { code, message } },
+    structuredContent: { error: { code, message, category: "TOOL_EXECUTION_FAILED" } },
     isError: true,
   };
 }
@@ -168,15 +198,47 @@ function checkKeys(args: Record<string, unknown>, allowed: string[]): void {
 export interface McpServerOptions {
   apiKey?: string;
   engine?: AgentToolsEngine;
+  /** Pre-built audit log; takes precedence over `auditCapacity`. */
+  auditLog?: AuditLog;
+  /** Audit ring capacity when no `auditLog` is supplied. Default 1000. */
+  auditCapacity?: number;
+  /**
+   * Per-key token-bucket limits. Defaults: capacity 60, refill 10/second.
+   * Pass `false` to disable rate limiting (auditing stays on).
+   */
+  rateLimit?: RateLimitOptions | false;
+  /** Millisecond clock for audit timestamps, durations, and refill. */
+  now?: () => number;
 }
 
 export class McpServer {
   readonly engine: AgentToolsEngine;
+  readonly auditLog: AuditLog;
+  readonly rateLimiter: TokenBucketRateLimiter | null;
   private readonly apiKey: string | undefined;
+  private readonly now: () => number;
 
   constructor(options: McpServerOptions = {}) {
     this.engine = options.engine ?? new AgentToolsEngine();
     this.apiKey = options.apiKey;
+    this.now = options.now ?? (() => Date.now());
+    this.auditLog =
+      options.auditLog ??
+      new AuditLog(options.auditCapacity !== undefined ? { capacity: options.auditCapacity } : {});
+    this.rateLimiter =
+      options.rateLimit === false
+        ? null
+        : new TokenBucketRateLimiter({ ...(options.rateLimit ?? {}), now: this.now });
+  }
+
+  /** Audit records for every tools/call attempt, oldest first. */
+  auditEntries(): ToolCallAuditRecord[] {
+    return this.auditLog.entries();
+  }
+
+  /** The audit log as NDJSON (one JSON record per line). */
+  exportAuditNdjson(): string {
+    return this.auditLog.exportNdjson();
   }
 
   /** Handle one newline-delimited JSON-RPC message. Returns null for notifications. */
@@ -223,15 +285,67 @@ export class McpServer {
   }
 
   private callTool(id: JsonRpcId, params: unknown): string {
+    const startedAtMs = this.now();
+    const toolName =
+      isRecord(params) && typeof params.name === "string" ? params.name : "(missing)";
+    const keyFingerprint = fingerprintApiKey(isRecord(params) ? params.apiKey : undefined);
+    const argsHash = hashArguments(isRecord(params) ? params.arguments : null);
+    const finish = (response: string, outcome: ToolCallOutcome, errorCode?: string): string => {
+      this.auditLog.append({
+        at: new Date(startedAtMs).toISOString(),
+        keyFingerprint,
+        tool: toolName,
+        argsHash,
+        outcome,
+        durationMs: Math.max(0, this.now() - startedAtMs),
+        ...(errorCode !== undefined ? { errorCode } : {}),
+      });
+      return response;
+    };
+
     if (!isRecord(params) || typeof params.name !== "string") {
-      return rpcError(id, -32602, "INVALID_PARAMS", "tools/call requires params.name");
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", "tools/call requires params.name", {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
     }
     if (!verifyApiKey(this.apiKey, params.apiKey)) {
-      return rpcError(id, -32001, "UNAUTHORIZED", "missing or incorrect API key");
+      return finish(
+        rpcError(id, -32001, "UNAUTHORIZED", "missing or incorrect API key", {
+          category: "AUTH_FAILED",
+        }),
+        "AUTH_FAILED",
+        "UNAUTHORIZED",
+      );
+    }
+    // Rate limiting runs after auth (failed attempts never consume an
+    // authenticated key's quota) and before execution (an over-limit
+    // call must not run the tool).
+    if (this.rateLimiter !== null) {
+      const decision = this.rateLimiter.tryAcquire(keyFingerprint);
+      if (!decision.allowed) {
+        return finish(
+          rpcError(id, -32003, "RATE_LIMITED", "rate limit exceeded for this API key", {
+            category: "RATE_LIMITED",
+            retryAfterMs: decision.retryAfterMs,
+          }),
+          "RATE_LIMITED",
+          "RATE_LIMITED",
+        );
+      }
     }
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!isRecord(args)) {
-      return rpcError(id, -32602, "INVALID_PARAMS", "params.arguments must be an object");
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", "params.arguments must be an object", {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
     }
     try {
       switch (params.name) {
@@ -243,7 +357,7 @@ export class McpServer {
             amountCents: reqInt(args, "amountCents"),
             ...(currency !== undefined ? { currency } : {}),
           });
-          return result(id, toolSuccess(task));
+          return finish(result(id, toolSuccess(task)), "SUCCESS");
         }
         case "task.advance": {
           checkKeys(args, ["id", "event"]);
@@ -255,11 +369,11 @@ export class McpServer {
             reqString(args, "id"),
             event as (typeof TASK_EVENTS)[number],
           );
-          return result(id, toolSuccess(task));
+          return finish(result(id, toolSuccess(task)), "SUCCESS");
         }
         case "task.get": {
           checkKeys(args, ["id"]);
-          return result(id, toolSuccess(this.engine.getTask(reqString(args, "id"))));
+          return finish(result(id, toolSuccess(this.engine.getTask(reqString(args, "id")))), "SUCCESS");
         }
         case "escrow.quote": {
           checkKeys(args, ["amountCents", "feeBps", "currency"]);
@@ -270,23 +384,41 @@ export class McpServer {
             ...(feeBps !== undefined ? { feeBps } : {}),
             ...(currency !== undefined ? { currency } : {}),
           });
-          return result(id, toolSuccess(quote));
+          return finish(result(id, toolSuccess(quote)), "SUCCESS");
         }
         case "settlement.status": {
           checkKeys(args, ["taskId"]);
-          return result(id, toolSuccess(this.engine.settlementStatus(reqString(args, "taskId"))));
+          return finish(
+            result(id, toolSuccess(this.engine.settlementStatus(reqString(args, "taskId")))),
+            "SUCCESS",
+          );
         }
         default:
-          return rpcError(id, -32002, "UNKNOWN_TOOL", `unknown tool: ${params.name}`);
+          return finish(
+            rpcError(id, -32002, "UNKNOWN_TOOL", `unknown tool: ${params.name}`, {
+              category: "UNKNOWN_TOOL",
+            }),
+            "UNKNOWN_TOOL",
+            "UNKNOWN_TOOL",
+          );
       }
     } catch (err) {
       if (err instanceof ParamError) {
-        return rpcError(id, -32602, "INVALID_PARAMS", err.message);
+        return finish(
+          rpcError(id, -32602, "INVALID_PARAMS", err.message, { category: "INVALID_ARGUMENTS" }),
+          "INVALID_ARGUMENTS",
+          "INVALID_PARAMS",
+        );
       }
       if (err instanceof EngineError) {
-        return result(id, toolError(err.code, err.message));
+        return finish(result(id, toolError(err.code, err.message)), "TOOL_EXECUTION_FAILED", err.code);
       }
-      throw err;
+      const message = err instanceof Error ? err.message : "internal error";
+      return finish(
+        rpcError(id, -32603, "INTERNAL_ERROR", message, { category: "TOOL_EXECUTION_FAILED" }),
+        "TOOL_EXECUTION_FAILED",
+        "INTERNAL_ERROR",
+      );
     }
   }
 }

@@ -61,3 +61,6 @@ send("tools/call without a key (rejected)", {
   method: "tools/call",
   params: { name: "task.get", arguments: { id: task.id } },
 });
+
+console.log("\n> audit log (NDJSON export; key fingerprints only, never the key)");
+process.stdout.write(server.exportAuditNdjson());

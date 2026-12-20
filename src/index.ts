@@ -9,6 +9,24 @@ import { createInterface } from "node:readline";
 import { McpServer } from "./server.js";
 
 export { McpServer, TOOLS, PROTOCOL_VERSION, SERVER_INFO, verifyApiKey } from "./server.js";
+export type { McpServerOptions } from "./server.js";
+export {
+  AuditLog,
+  TokenBucketRateLimiter,
+  TOOL_ERROR_TAXONOMY,
+  canonicalJson,
+  fingerprintApiKey,
+  hashArguments,
+} from "./audit.js";
+export type {
+  AuditLogOptions,
+  RateLimitDecision,
+  RateLimitOptions,
+  ToolCallAuditRecord,
+  ToolCallOutcome,
+  ToolErrorCategory,
+  ToolErrorMapping,
+} from "./audit.js";
 export { AgentToolsEngine, EngineError, TASK_EVENTS } from "./engine.js";
 export type { Task, TaskState, TaskEvent, EscrowQuote, SettlementStatus } from "./engine.js";
 
