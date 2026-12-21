@@ -78,6 +78,16 @@ const TRANSITIONS: Record<TaskEvent, Partial<Record<TaskState, TaskState>>> = {
 
 export const TASK_EVENTS = Object.keys(TRANSITIONS) as TaskEvent[];
 
+/**
+ * Events the transition table allows from a state, in TASK_EVENTS order.
+ * Terminal states (PAID, CANCELLED) allow none. Derived from the same
+ * table `advanceTask` enforces, so prompt/resource views cannot drift
+ * from the enforced lifecycle.
+ */
+export function allowedEventsForState(state: TaskState): TaskEvent[] {
+  return TASK_EVENTS.filter((event) => TRANSITIONS[event][state] !== undefined);
+}
+
 function assertAmountCents(value: number, field: string): void {
   if (!Number.isInteger(value) || value < 0) {
     throw new EngineError("VALIDATION", `${field} must be a non-negative integer number of cents`);
@@ -139,6 +149,11 @@ export class AgentToolsEngine {
 
   taskCount(): number {
     return this.tasks.size;
+  }
+
+  /** Defensive copies of every task, in creation order. */
+  listTasks(): Task[] {
+    return [...this.tasks.values()].map(copyTask);
   }
 
   /**

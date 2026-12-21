@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- MCP Resources surface: `resources/list`, `resources/templates/list`, and `resources/read` expose URI-addressed read-only views (`task://<taskId>`, `settlement://<taskId>`, `audit://recent[/<limit>]`) served from the same engine state as the tools. URI parsing is fail-closed (scheme allowlist, single-segment ids, traversal/encoding rejected with `INVALID_RESOURCE_URI`); missing records return `RESOURCE_NOT_FOUND` (-32004).
+- MCP Prompts surface: `prompts/list` and `prompts/get` serve two parameterized templates (`dispute-brief`, `task-acceptance-checklist`) rendered by pure functions from engine state, with fail-closed argument validation (required/type/unknown/length). Unknown prompts return `UNKNOWN_PROMPT` (-32002).
+- `initialize` now declares all three primitives (`tools`, `resources` with `subscribe: false`, `prompts`); `resources/subscribe` returns METHOD_NOT_FOUND. Discovery lists without engine data stay open; `resources/list`, `resources/read`, and `prompts/get` require the per-call API key and share the per-key rate-limit bucket with tool calls.
+- Audit records gain an `action` class (`TOOL_CALL`, `RESOURCE_READ`, `PROMPT_GET`); resource reads are labeled by scheme only, with ids covered by the argument hash. Test suite grows 35 → 54, including a mutation check that removing the URI validation turns the traversal tests red.
+
 ## 0.2.0
 
 - Tool-call audit log: every `tools/call` attempt records timestamp, key fingerprint (never the plaintext key), tool name, argument hash, classified outcome, and duration in a bounded ring (default 1000) with NDJSON export (`auditEntries()` / `exportAuditNdjson()`).

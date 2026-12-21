@@ -1,6 +1,7 @@
 /**
  * Scripted protocol round-trip against an in-memory server instance:
- * initialize -> tools/list -> create -> advance to PAID -> settlement.
+ * initialize -> tools/list -> create -> advance to PAID -> settlement ->
+ * resources/list/read -> prompts/list/get.
  * Run with `npm run demo`.
  */
 import { McpServer } from "./server.js";
@@ -60,6 +61,46 @@ send("tools/call without a key (rejected)", {
   id: 7,
   method: "tools/call",
   params: { name: "task.get", arguments: { id: task.id } },
+});
+send("resources/templates/list", { jsonrpc: "2.0", id: 8, method: "resources/templates/list" });
+send("resources/list", {
+  jsonrpc: "2.0",
+  id: 9,
+  method: "resources/list",
+  params: { apiKey: "demo-key" },
+});
+send("resources/read task", {
+  jsonrpc: "2.0",
+  id: 10,
+  method: "resources/read",
+  params: { uri: `task://${task.id}`, apiKey: "demo-key" },
+});
+send("resources/read traversal (rejected)", {
+  jsonrpc: "2.0",
+  id: 11,
+  method: "resources/read",
+  params: { uri: "task://../audit/recent", apiKey: "demo-key" },
+});
+send("prompts/list", { jsonrpc: "2.0", id: 12, method: "prompts/list" });
+send("prompts/get dispute-brief", {
+  jsonrpc: "2.0",
+  id: 13,
+  method: "prompts/get",
+  params: {
+    name: "dispute-brief",
+    apiKey: "demo-key",
+    arguments: { taskId: task.id, focus: "late delivery" },
+  },
+});
+send("prompts/get task-acceptance-checklist", {
+  jsonrpc: "2.0",
+  id: 14,
+  method: "prompts/get",
+  params: {
+    name: "task-acceptance-checklist",
+    apiKey: "demo-key",
+    arguments: { taskId: task.id, reviewer: "Ada" },
+  },
 });
 
 console.log("\n> audit log (NDJSON export; key fingerprints only, never the key)");

@@ -2,18 +2,28 @@
  * MCP (Model Context Protocol) server speaking JSON-RPC 2.0 over
  * newline-delimited stdio, zero runtime dependencies.
  *
- * Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`.
- * Messages without an `id` are notifications and are never answered.
- * `tools/call` requires a per-call API key (`params.apiKey`) checked in
- * constant time against the key the server was constructed with; a
- * missing or wrong key returns a JSON-RPC error and the tool is not run.
+ * Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`,
+ * `resources/list`, `resources/templates/list`, `resources/read`,
+ * `prompts/list`, and `prompts/get` — the three MCP primitives (tools,
+ * resources, prompts). `resources/subscribe` is deliberately not
+ * implemented and returns METHOD_NOT_FOUND. Messages without an `id`
+ * are notifications and are never answered.
  *
- * Every `tools/call` attempt is audited (see `audit.ts`): timestamp, key
- * fingerprint (never the plaintext key), tool name, argument hash,
- * classified outcome, and duration, kept in a bounded in-process ring and
- * exportable as NDJSON. Authenticated calls pass a per-key token-bucket
- * rate limiter before the tool runs; an over-limit call is rejected with
- * `RATE_LIMITED` and never executes.
+ * Discovery lists that carry no engine data (`tools/list`,
+ * `resources/templates/list`, `prompts/list`) are open. Everything
+ * that returns engine data (`tools/call`, `resources/list`,
+ * `resources/read`, `prompts/get`) requires a per-call API key
+ * (`params.apiKey`) checked in constant time against the key the
+ * server was constructed with; a missing or wrong key returns a
+ * JSON-RPC error and nothing executes or is read.
+ *
+ * Every guarded attempt is audited (see `audit.ts`): timestamp, key
+ * fingerprint (never the plaintext key), action class (`TOOL_CALL`,
+ * `RESOURCE_READ`, `PROMPT_GET`), target label, argument hash,
+ * classified outcome, and duration, kept in a bounded in-process ring
+ * and exportable as NDJSON. Authenticated calls pass a per-key
+ * token-bucket rate limiter before execution; an over-limit call is
+ * rejected with `RATE_LIMITED` and never runs.
  *
  * Error taxonomy: every failure is classified into one of five categories
  * (`AUTH_FAILED`, `UNKNOWN_TOOL`, `INVALID_ARGUMENTS`,
@@ -38,14 +48,30 @@ import {
   TokenBucketRateLimiter,
   fingerprintApiKey,
   hashArguments,
+  type AuditAction,
   type RateLimitOptions,
   type ToolCallAuditRecord,
   type ToolCallOutcome,
   type ToolErrorCategory,
 } from "./audit.js";
+import {
+  PROMPTS,
+  RESOURCE_MIME_TYPE,
+  RESOURCE_TEMPLATES,
+  PromptArgumentError,
+  ResourceUriError,
+  findPrompt,
+  listResources,
+  parseResourceUri,
+  renderPrompt,
+  validatePromptArguments,
+} from "./surface.js";
 
 export const PROTOCOL_VERSION = "2024-11-05";
-export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.2.0" } as const;
+export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.3.0" } as const;
+
+/** JSON-RPC code for a well-formed resource URI whose record does not exist. */
+export const RESOURCE_NOT_FOUND_CODE = -32004;
 
 type JsonRpcId = string | number | null;
 
@@ -231,7 +257,7 @@ export class McpServer {
         : new TokenBucketRateLimiter({ ...(options.rateLimit ?? {}), now: this.now });
   }
 
-  /** Audit records for every tools/call attempt, oldest first. */
+  /** Audit records for every guarded attempt (tools, resources, prompts), oldest first. */
   auditEntries(): ToolCallAuditRecord[] {
     return this.auditLog.entries();
   }
@@ -270,7 +296,11 @@ export class McpServer {
       case "initialize":
         return result(id, {
           protocolVersion: PROTOCOL_VERSION,
-          capabilities: { tools: {} },
+          capabilities: {
+            tools: {},
+            resources: { subscribe: false, listChanged: false },
+            prompts: { listChanged: false },
+          },
           serverInfo: SERVER_INFO,
         });
       case "ping":
@@ -279,22 +309,44 @@ export class McpServer {
         return result(id, { tools: TOOLS });
       case "tools/call":
         return this.callTool(id, params);
+      case "resources/list":
+        return this.listResources(id, params);
+      case "resources/templates/list":
+        return result(id, { resourceTemplates: RESOURCE_TEMPLATES });
+      case "resources/read":
+        return this.readResource(id, params);
+      case "prompts/list":
+        return result(id, { prompts: PROMPTS });
+      case "prompts/get":
+        return this.getPrompt(id, params);
       default:
         return rpcError(id, -32601, "METHOD_NOT_FOUND", `unknown method: ${method}`);
     }
   }
 
-  private callTool(id: JsonRpcId, params: unknown): string {
+  /**
+   * Start an audited, guarded surface call. `finish` appends the audit
+   * record and returns the response; every exit path must go through
+   * it so no attempt escapes the log.
+   */
+  private beginAudited(
+    params: unknown,
+    action: AuditAction,
+    target: string,
+    argsForHash: unknown,
+  ): {
+    keyFingerprint: string;
+    finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string;
+  } {
     const startedAtMs = this.now();
-    const toolName =
-      isRecord(params) && typeof params.name === "string" ? params.name : "(missing)";
     const keyFingerprint = fingerprintApiKey(isRecord(params) ? params.apiKey : undefined);
-    const argsHash = hashArguments(isRecord(params) ? params.arguments : null);
+    const argsHash = hashArguments(argsForHash);
     const finish = (response: string, outcome: ToolCallOutcome, errorCode?: string): string => {
       this.auditLog.append({
         at: new Date(startedAtMs).toISOString(),
+        action,
         keyFingerprint,
-        tool: toolName,
+        tool: target,
         argsHash,
         outcome,
         durationMs: Math.max(0, this.now() - startedAtMs),
@@ -302,17 +354,22 @@ export class McpServer {
       });
       return response;
     };
+    return { keyFingerprint, finish };
+  }
 
-    if (!isRecord(params) || typeof params.name !== "string") {
-      return finish(
-        rpcError(id, -32602, "INVALID_PARAMS", "tools/call requires params.name", {
-          category: "INVALID_ARGUMENTS",
-        }),
-        "INVALID_ARGUMENTS",
-        "INVALID_PARAMS",
-      );
-    }
-    if (!verifyApiKey(this.apiKey, params.apiKey)) {
+  /**
+   * Auth, then rate limit. Returns the blocking error response, or
+   * null when the call may proceed. Rate limiting runs after auth
+   * (failed attempts never consume an authenticated key's quota) and
+   * before execution (an over-limit call must not run).
+   */
+  private authAndRateLimit(
+    id: JsonRpcId,
+    params: unknown,
+    keyFingerprint: string,
+    finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string,
+  ): string | null {
+    if (!verifyApiKey(this.apiKey, isRecord(params) ? params.apiKey : undefined)) {
       return finish(
         rpcError(id, -32001, "UNAUTHORIZED", "missing or incorrect API key", {
           category: "AUTH_FAILED",
@@ -321,9 +378,6 @@ export class McpServer {
         "UNAUTHORIZED",
       );
     }
-    // Rate limiting runs after auth (failed attempts never consume an
-    // authenticated key's quota) and before execution (an over-limit
-    // call must not run the tool).
     if (this.rateLimiter !== null) {
       const decision = this.rateLimiter.tryAcquire(keyFingerprint);
       if (!decision.allowed) {
@@ -337,6 +391,237 @@ export class McpServer {
         );
       }
     }
+    return null;
+  }
+
+  private listResources(id: JsonRpcId, params: unknown): string {
+    const { keyFingerprint, finish } = this.beginAudited(params, "RESOURCE_READ", "resources/list", {});
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    if (blocked !== null) return blocked;
+    if (params !== undefined && !isRecord(params)) {
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", "resources/list params must be an object", {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
+    }
+    const record = isRecord(params) ? params : {};
+    for (const key of Object.keys(record)) {
+      if (key !== "apiKey" && key !== "cursor") {
+        return finish(
+          rpcError(id, -32602, "INVALID_PARAMS", `unknown argument: ${key}`, {
+            category: "INVALID_ARGUMENTS",
+          }),
+          "INVALID_ARGUMENTS",
+          "INVALID_PARAMS",
+        );
+      }
+    }
+    if (record.cursor !== undefined && typeof record.cursor !== "string") {
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", "cursor must be a string", {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
+    }
+    // Single page: the full concrete list is returned and no
+    // nextCursor is issued, so a client-supplied cursor is accepted
+    // for shape compatibility and otherwise ignored.
+    return finish(result(id, { resources: listResources(this.engine.listTasks()) }), "SUCCESS");
+  }
+
+  private readResource(id: JsonRpcId, params: unknown): string {
+    const uri = isRecord(params) && typeof params.uri === "string" ? params.uri : undefined;
+    const schemeMatch = uri !== undefined ? /^([a-z][a-z0-9+.-]*):\/\//.exec(uri) : null;
+    const target = uri === undefined ? "(missing)" : `resource:${schemeMatch?.[1] ?? "unknown"}`;
+    const { keyFingerprint, finish } = this.beginAudited(
+      params,
+      "RESOURCE_READ",
+      target,
+      uri === undefined ? null : { uri },
+    );
+    if (uri === undefined || uri === "") {
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", "resources/read requires params.uri", {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
+    }
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    if (blocked !== null) return blocked;
+    const record = params as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (key !== "apiKey" && key !== "uri") {
+        return finish(
+          rpcError(id, -32602, "INVALID_PARAMS", `unknown argument: ${key}`, {
+            category: "INVALID_ARGUMENTS",
+          }),
+          "INVALID_ARGUMENTS",
+          "INVALID_PARAMS",
+        );
+      }
+    }
+    let parsed;
+    try {
+      parsed = parseResourceUri(uri);
+    } catch (err) {
+      if (err instanceof ResourceUriError) {
+        return finish(
+          rpcError(id, -32602, err.code, err.message, { category: "INVALID_ARGUMENTS" }),
+          "INVALID_ARGUMENTS",
+          err.code,
+        );
+      }
+      throw err;
+    }
+    try {
+      const payload =
+        parsed.kind === "task"
+          ? this.engine.getTask(parsed.taskId)
+          : parsed.kind === "settlement"
+            ? this.engine.settlementStatus(parsed.taskId)
+            : {
+                entries: this.auditLog.recent(parsed.limit),
+                droppedCount: this.auditLog.droppedCount,
+                capacity: this.auditLog.capacity,
+              };
+      return finish(
+        result(id, {
+          contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: JSON.stringify(payload) }],
+        }),
+        "SUCCESS",
+      );
+    } catch (err) {
+      if (err instanceof EngineError) {
+        return finish(
+          rpcError(id, RESOURCE_NOT_FOUND_CODE, "RESOURCE_NOT_FOUND", err.message, {
+            category: "TOOL_EXECUTION_FAILED",
+          }),
+          "TOOL_EXECUTION_FAILED",
+          "RESOURCE_NOT_FOUND",
+        );
+      }
+      throw err;
+    }
+  }
+
+  private getPrompt(id: JsonRpcId, params: unknown): string {
+    const name = isRecord(params) && typeof params.name === "string" ? params.name : undefined;
+    const { keyFingerprint, finish } = this.beginAudited(
+      params,
+      "PROMPT_GET",
+      name ?? "(missing)",
+      isRecord(params) ? (params.arguments ?? null) : null,
+    );
+    if (name === undefined) {
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", "prompts/get requires params.name", {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
+    }
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    if (blocked !== null) return blocked;
+    const record = params as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (key !== "name" && key !== "apiKey" && key !== "arguments") {
+        return finish(
+          rpcError(id, -32602, "INVALID_PARAMS", `unknown argument: ${key}`, {
+            category: "INVALID_ARGUMENTS",
+          }),
+          "INVALID_ARGUMENTS",
+          "INVALID_PARAMS",
+        );
+      }
+    }
+    const definition = findPrompt(name);
+    if (definition === undefined) {
+      return finish(
+        rpcError(id, -32002, "UNKNOWN_PROMPT", `unknown prompt: ${name}`, {
+          category: "UNKNOWN_TOOL",
+        }),
+        "UNKNOWN_TOOL",
+        "UNKNOWN_PROMPT",
+      );
+    }
+    const rawArgs = record.arguments === undefined ? {} : record.arguments;
+    if (!isRecord(rawArgs)) {
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", "params.arguments must be an object", {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
+    }
+    let args: Record<string, string>;
+    try {
+      args = validatePromptArguments(definition, rawArgs);
+    } catch (err) {
+      if (err instanceof PromptArgumentError) {
+        return finish(
+          rpcError(id, -32602, "INVALID_PARAMS", err.message, { category: "INVALID_ARGUMENTS" }),
+          "INVALID_ARGUMENTS",
+          "INVALID_PARAMS",
+        );
+      }
+      throw err;
+    }
+    try {
+      const task = this.engine.getTask(args.taskId as string);
+      const settlement = this.engine.settlementStatus(task.id);
+      return finish(
+        result(id, {
+          description: definition.description,
+          messages: [
+            { role: "user", content: { type: "text", text: renderPrompt(name, task, settlement, args) } },
+          ],
+        }),
+        "SUCCESS",
+      );
+    } catch (err) {
+      if (err instanceof EngineError) {
+        return finish(
+          rpcError(id, RESOURCE_NOT_FOUND_CODE, err.code, err.message, {
+            category: "TOOL_EXECUTION_FAILED",
+          }),
+          "TOOL_EXECUTION_FAILED",
+          err.code,
+        );
+      }
+      throw err;
+    }
+  }
+
+  private callTool(id: JsonRpcId, params: unknown): string {
+    const toolName =
+      isRecord(params) && typeof params.name === "string" ? params.name : "(missing)";
+    const { keyFingerprint, finish } = this.beginAudited(
+      params,
+      "TOOL_CALL",
+      toolName,
+      isRecord(params) ? (params.arguments ?? null) : null,
+    );
+
+    if (!isRecord(params) || typeof params.name !== "string") {
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", "tools/call requires params.name", {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
+    }
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    if (blocked !== null) return blocked;
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!isRecord(args)) {
       return finish(

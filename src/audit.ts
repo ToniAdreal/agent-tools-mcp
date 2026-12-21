@@ -27,6 +27,13 @@ export type ToolErrorCategory =
 
 export type ToolCallOutcome = "SUCCESS" | ToolErrorCategory;
 
+/**
+ * Which protocol surface produced an audit record. Tool calls, resource
+ * reads (including `resources/list`), and prompt gets share one ring
+ * and one outcome taxonomy; the action says which surface was used.
+ */
+export type AuditAction = "TOOL_CALL" | "RESOURCE_READ" | "PROMPT_GET";
+
 export interface ToolErrorMapping {
   /** JSON-RPC error code, or null when delivered as an MCP tool result. */
   jsonRpcCode: number | null;
@@ -54,11 +61,19 @@ export const TOOL_ERROR_TAXONOMY: Record<ToolErrorCategory, ToolErrorMapping> = 
 export interface ToolCallAuditRecord {
   /** Monotonic sequence number, starting at 1; survives ring eviction. */
   seq: number;
+  /** Protocol surface that produced the record. */
+  action: AuditAction;
   /** ISO-8601 timestamp of the call. */
   at: string;
   /** `sha256:<first 16 hex>` of the presented key, or "none". Never the key. */
   keyFingerprint: string;
-  /** Tool name as requested ("(missing)" when the request carried none). */
+  /**
+   * Target label as requested: the tool name for TOOL_CALL, the prompt
+   * name for PROMPT_GET, and `resources/list` or `resource:<scheme>`
+   * for RESOURCE_READ ("(missing)" when the request carried none).
+   * Resource ids and argument values are never stored; they are
+   * covered by `argsHash` instead.
+   */
   tool: string;
   /** `sha256:<hex>` of the canonical JSON arguments. Never the values. */
   argsHash: string;
@@ -119,8 +134,10 @@ export class AuditLog {
     this.capacity = capacity;
   }
 
-  append(record: Omit<ToolCallAuditRecord, "seq">): ToolCallAuditRecord {
-    const stored: ToolCallAuditRecord = { ...record, seq: this.nextSeq };
+  append(
+    record: Omit<ToolCallAuditRecord, "seq" | "action"> & { action?: AuditAction },
+  ): ToolCallAuditRecord {
+    const stored: ToolCallAuditRecord = { action: "TOOL_CALL", ...record, seq: this.nextSeq };
     this.nextSeq += 1;
     this.records.push(stored);
     while (this.records.length > this.capacity) {
@@ -133,6 +150,14 @@ export class AuditLog {
   /** Defensive copies, oldest first. */
   entries(): ToolCallAuditRecord[] {
     return this.records.map((r) => ({ ...r }));
+  }
+
+  /** Defensive copies of the most recent `limit` records, oldest first. */
+  recent(limit: number): ToolCallAuditRecord[] {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new Error(`recent limit must be a positive integer, got ${String(limit)}`);
+    }
+    return this.records.slice(-limit).map((r) => ({ ...r }));
   }
 
   get size(): number {

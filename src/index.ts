@@ -8,7 +8,38 @@
 import { createInterface } from "node:readline";
 import { McpServer } from "./server.js";
 
-export { McpServer, TOOLS, PROTOCOL_VERSION, SERVER_INFO, verifyApiKey } from "./server.js";
+export {
+  McpServer,
+  TOOLS,
+  PROTOCOL_VERSION,
+  RESOURCE_NOT_FOUND_CODE,
+  SERVER_INFO,
+  verifyApiKey,
+} from "./server.js";
+export {
+  AUDIT_RECENT_DEFAULT_LIMIT,
+  AUDIT_RECENT_MAX_LIMIT,
+  PROMPTS,
+  PROMPT_ARGUMENT_MAX_LENGTH,
+  RESOURCE_MIME_TYPE,
+  RESOURCE_TEMPLATES,
+  PromptArgumentError,
+  ResourceUriError,
+  findPrompt,
+  listResources,
+  parseResourceUri,
+  renderAcceptanceChecklist,
+  renderDisputeBrief,
+  renderPrompt,
+  validatePromptArguments,
+} from "./surface.js";
+export type {
+  ParsedResourceUri,
+  PromptArgumentDefinition,
+  PromptDefinition,
+  ResourceDefinition,
+  ResourceTemplateDefinition,
+} from "./surface.js";
 export type { McpServerOptions } from "./server.js";
 export {
   AuditLog,
@@ -19,6 +50,7 @@ export {
   hashArguments,
 } from "./audit.js";
 export type {
+  AuditAction,
   AuditLogOptions,
   RateLimitDecision,
   RateLimitOptions,
@@ -27,7 +59,7 @@ export type {
   ToolErrorCategory,
   ToolErrorMapping,
 } from "./audit.js";
-export { AgentToolsEngine, EngineError, TASK_EVENTS } from "./engine.js";
+export { AgentToolsEngine, EngineError, TASK_EVENTS, allowedEventsForState } from "./engine.js";
 export type { Task, TaskState, TaskEvent, EscrowQuote, SettlementStatus } from "./engine.js";
 
 function apiKeyFromArgs(argv: string[]): string | undefined {
