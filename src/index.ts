@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { McpServer } from "./server.js";
 
 export {
+  COMPLETION_MAX_VALUES,
   McpServer,
   TOOLS,
   PROTOCOL_VERSION,
@@ -17,8 +18,18 @@ export {
   verifyApiKey,
 } from "./server.js";
 export {
+  DEFAULT_MAX_PAGE_SIZE,
+  InvalidCursorError,
+  decodeCursor,
+  encodeCursor,
+  listFingerprint,
+  paginate,
+} from "./pagination.js";
+export type { Page } from "./pagination.js";
+export {
   AUDIT_RECENT_DEFAULT_LIMIT,
   AUDIT_RECENT_MAX_LIMIT,
+  DISPUTE_FOCUS_COMPLETIONS,
   PROMPTS,
   PROMPT_ARGUMENT_MAX_LENGTH,
   RESOURCE_MIME_TYPE,
@@ -28,9 +39,12 @@ export {
   findPrompt,
   listResources,
   parseResourceUri,
+  promptArgumentCandidates,
   renderAcceptanceChecklist,
   renderDisputeBrief,
   renderPrompt,
+  resourceTemplateCandidates,
+  templateVariables,
   validatePromptArguments,
 } from "./surface.js";
 export type {

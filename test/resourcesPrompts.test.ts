@@ -74,7 +74,7 @@ test("capability declaration matches the implemented method set", () => {
   const server = makeServer();
   const init = call(server, "initialize", {});
   const capabilities = init.result?.capabilities as Record<string, Record<string, unknown>>;
-  assert.deepEqual(Object.keys(capabilities).sort(), ["prompts", "resources", "tools"]);
+  assert.deepEqual(Object.keys(capabilities).sort(), ["completions", "prompts", "resources", "tools"]);
   assert.equal(capabilities.resources?.subscribe, false);
   // Every declared surface answers; the undeclared subscribe does not.
   assert.equal(call(server, "tools/list").error, undefined);

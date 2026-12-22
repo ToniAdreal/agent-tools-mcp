@@ -1,7 +1,8 @@
 /**
  * Scripted protocol round-trip against an in-memory server instance:
- * initialize -> tools/list -> create -> advance to PAID -> settlement ->
- * resources/list/read -> prompts/list/get.
+ * initialize -> tools/list (paginated) -> create -> advance to PAID ->
+ * settlement -> resources/list/read -> prompts/list/get ->
+ * completion/complete.
  * Run with `npm run demo`.
  */
 import { McpServer } from "./server.js";
@@ -24,7 +25,18 @@ send("initialize", {
   params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "demo", version: "0" } },
 });
 send("notifications/initialized", { jsonrpc: "2.0", method: "notifications/initialized" });
-send("tools/list", { jsonrpc: "2.0", id: 2, method: "tools/list" });
+const toolsPage = send("tools/list page 1 (pageSize 2)", {
+  jsonrpc: "2.0",
+  id: 2,
+  method: "tools/list",
+  params: { pageSize: 2 },
+});
+send("tools/list page 2 (cursor)", {
+  jsonrpc: "2.0",
+  id: 2,
+  method: "tools/list",
+  params: { pageSize: 2, cursor: (toolsPage.result as { nextCursor: string }).nextCursor },
+});
 const created = send("task.create", {
   jsonrpc: "2.0",
   id: 3,
@@ -100,6 +112,27 @@ send("prompts/get task-acceptance-checklist", {
     name: "task-acceptance-checklist",
     apiKey: "demo-key",
     arguments: { taskId: task.id, reviewer: "Ada" },
+  },
+});
+
+send("completion/complete prompt focus", {
+  jsonrpc: "2.0",
+  id: 15,
+  method: "completion/complete",
+  params: {
+    apiKey: "demo-key",
+    ref: { type: "ref/prompt", name: "dispute-brief" },
+    argument: { name: "focus", value: "late" },
+  },
+});
+send("completion/complete resource template taskId", {
+  jsonrpc: "2.0",
+  id: 16,
+  method: "completion/complete",
+  params: {
+    apiKey: "demo-key",
+    ref: { type: "ref/resource", uri: "task://{taskId}" },
+    argument: { name: "taskId", value: "" },
   },
 });
 

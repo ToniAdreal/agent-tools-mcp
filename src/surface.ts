@@ -302,3 +302,84 @@ export function renderPrompt(
       throw new PromptArgumentError(`unknown prompt: ${name}`);
   }
 }
+
+/**
+ * Argument completion (`completion/complete`) candidate sets.
+ *
+ * Prompt arguments complete from a declared candidate set per
+ * argument: `taskId` completes from the ids of tasks that exist right
+ * now, `focus` from the dispute-focus vocabulary below, and
+ * `reviewer` deliberately has no candidate set (free-form name), so
+ * it completes to an empty list rather than invented names.
+ * Resource template variables complete from the segments of the
+ * concrete resources that exist right now: `task://{taskId}` and
+ * `settlement://{taskId}` yield existing task ids, while
+ * `audit://recent/{limit}` yields nothing because the only concrete
+ * audit resource (`audit://recent`) carries no limit segment.
+ */
+
+/** Dispute-focus vocabulary offered when completing `dispute-brief`'s `focus`. */
+export const DISPUTE_FOCUS_COMPLETIONS: readonly string[] = [
+  "late delivery",
+  "missing evidence",
+  "partial delivery",
+  "payment dispute",
+  "quality issue",
+];
+
+/**
+ * Candidates for one prompt argument, or undefined when the prompt or
+ * argument does not exist. A known argument with no candidate set
+ * returns an empty array.
+ */
+export function promptArgumentCandidates(
+  promptName: string,
+  argumentName: string,
+  tasks: Task[],
+): string[] | undefined {
+  const definition = findPrompt(promptName);
+  if (definition === undefined) return undefined;
+  if (!definition.arguments.some((a) => a.name === argumentName)) return undefined;
+  if (argumentName === "taskId") return tasks.map((t) => t.id);
+  if (promptName === "dispute-brief" && argumentName === "focus") {
+    return [...DISPUTE_FOCUS_COMPLETIONS];
+  }
+  return [];
+}
+
+/** The `{variable}` names declared by a resource URI template, in order. */
+export function templateVariables(uriTemplate: string): string[] {
+  return [...uriTemplate.matchAll(/\{([A-Za-z][A-Za-z0-9_]*)\}/g)].map((m) => m[1] as string);
+}
+
+/**
+ * Candidates for one resource template variable, derived from the
+ * concrete resources that exist right now: for each listed resource
+ * whose URI matches the template shape, the segment bound to the
+ * variable. Returns undefined when the template is unknown or does
+ * not declare the variable.
+ */
+export function resourceTemplateCandidates(
+  uriTemplate: string,
+  variableName: string,
+  tasks: Task[],
+): string[] | undefined {
+  const template = RESOURCE_TEMPLATES.find((t) => t.uriTemplate === uriTemplate);
+  if (template === undefined) return undefined;
+  const variables = templateVariables(uriTemplate);
+  const variableIndex = variables.indexOf(variableName);
+  if (variableIndex === -1) return undefined;
+  const pattern = new RegExp(
+    `^${uriTemplate
+      .split(/\{[A-Za-z][A-Za-z0-9_]*\}/)
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("([^/]+)")}$`,
+  );
+  const candidates: string[] = [];
+  for (const resource of listResources(tasks)) {
+    const match = pattern.exec(resource.uri);
+    const segment = match?.[variableIndex + 1];
+    if (segment !== undefined && !candidates.includes(segment)) candidates.push(segment);
+  }
+  return candidates;
+}

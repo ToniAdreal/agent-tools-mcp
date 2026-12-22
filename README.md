@@ -1,8 +1,8 @@
 # agent-tools-mcp
 
-A zero-runtime-dependency [MCP](https://modelcontextprotocol.io/) (Model Context Protocol) server in TypeScript. It speaks JSON-RPC 2.0 over newline-delimited stdio and implements all three MCP primitives for AI agents: tools (a task lifecycle, create → advance → settle, plus escrow fee quotes), resources (URI-addressed read-only views of the same engine state), and prompts (parameterized templates rendered from that state), guarded by per-call API-key auth.
+A zero-runtime-dependency [MCP](https://modelcontextprotocol.io/) (Model Context Protocol) server in TypeScript. It speaks JSON-RPC 2.0 over newline-delimited stdio and implements all three MCP primitives for AI agents: tools (a task lifecycle, create → advance → settle, plus escrow fee quotes), resources (URI-addressed read-only views of the same engine state), and prompts (parameterized templates rendered from that state), guarded by per-call API-key auth, with cursor pagination on every list method and argument completion (`completion/complete`).
 
-Built to be read as much as run: the protocol layer, the auth check, the state machine, the resources/prompts surface, and the audit/rate-limit layer are each a single file with behavior pinned by tests (54 tests, all passing).
+Built to be read as much as run: the protocol layer, the auth check, the state machine, the resources/prompts surface, the pagination layer, and the audit/rate-limit layer are each a single file with behavior pinned by tests (72 tests, all passing).
 
 ## Quickstart
 
@@ -93,9 +93,33 @@ Rendered text is deterministic: the same engine state and arguments always produ
 {"jsonrpc":"2.0","id":13,"result":{"description":"Brief an agent on a task dispute: facts from the record, evidence to request, next step.","messages":[{"role":"user","content":{"type":"text","text":"Dispute brief for task task-1\nTitle: Write the MCP demo\nState: PAID\n..."}}]}}
 ```
 
+## Pagination and completion
+
+All four list methods (`tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`) share one cursor pagination scheme. Pass `params.pageSize` to bound a page (clamped to the server's configured maximum, `maxPageSize`, default 50; the maximum is also the default page size) and follow `result.nextCursor` until it is absent on the last page:
+
+```json
+{"jsonrpc":"2.0","id":20,"method":"tools/list","params":{"pageSize":2}}
+{"jsonrpc":"2.0","id":20,"result":{"tools":[{"name":"task.create","description":"...","inputSchema":{...}},{"name":"task.advance","description":"...","inputSchema":{...}}],"nextCursor":"eyJ2IjoxLCJtIjoidG9vbHMvbGlzdCIsIm8iOjIsImYiOiI3YmVmODQ3ZDUyYjQzZWQ4In0"}}
+{"jsonrpc":"2.0","id":21,"method":"tools/list","params":{"pageSize":2,"cursor":"eyJ2IjoxLCJtIjoidG9vbHMvbGlzdCIsIm8iOjIsImYiOiI3YmVmODQ3ZDUyYjQzZWQ4In0"}}
+{"jsonrpc":"2.0","id":21,"result":{"tools":[{"name":"task.get","description":"...","inputSchema":{...}},{"name":"escrow.quote","description":"...","inputSchema":{...}}],"nextCursor":"eyJ2IjoxLCJtIjoidG9vbHMvbGlzdCIsIm8iOjQsImYiOiI3YmVmODQ3ZDUyYjQzZWQ4In0"}}
+```
+
+The cursor is opaque: it encodes the next offset plus a fingerprint of the full list as it stood when the cursor was issued. A tampered cursor, a cursor replayed against a different list method, or a cursor issued before the list changed (for example a task was created between `resources/list` pages) fails closed with `INVALID_CURSOR` (-32602) instead of returning a shifted page with duplicates or omissions. Invalid `pageSize`/`cursor` shapes and unknown list params return `INVALID_PARAMS` (-32602). Guarded lists still check the API key on every page; a cursor carries no authority.
+
+`completion/complete` prefix-completes prompt arguments and resource template variables. Prompt `taskId` completes from the ids of tasks that exist right now, `dispute-brief`'s `focus` from a declared dispute-focus vocabulary (`late delivery`, `missing evidence`, `partial delivery`, `payment dispute`, `quality issue`), and `reviewer` has no candidate set, so it completes to an empty list rather than invented names. Resource template variables complete from the segments of the concrete resources that exist right now: `task://{taskId}` and `settlement://{taskId}` yield existing task ids, while `audit://recent/{limit}` yields nothing because the only concrete audit resource carries no limit segment. Results are capped (`maxCompletionValues`, default and hard ceiling 100) with `total` counting every prefix match and `hasMore` reporting whether the cap cut any:
+
+```json
+{"jsonrpc":"2.0","id":22,"method":"completion/complete","params":{"apiKey":"dev-key","ref":{"type":"ref/prompt","name":"dispute-brief"},"argument":{"name":"focus","value":"late"}}}
+{"jsonrpc":"2.0","id":22,"result":{"completion":{"values":["late delivery"],"total":1,"hasMore":false}}}
+{"jsonrpc":"2.0","id":23,"method":"completion/complete","params":{"apiKey":"dev-key","ref":{"type":"ref/resource","uri":"task://{taskId}"},"argument":{"name":"taskId","value":""}}}
+{"jsonrpc":"2.0","id":23,"result":{"completion":{"values":["task-1"],"total":1,"hasMore":false}}}
+```
+
+Completion returns engine data (existing task ids), so it requires the per-call API key and is audited under the action of the surface it completes for (`PROMPT_GET` for prompt refs, `RESOURCE_READ` for resource refs). Unknown prompts return `UNKNOWN_PROMPT` (-32002); unknown arguments, variables, templates (`UNKNOWN_RESOURCE_TEMPLATE`), and malformed refs return -32602. `initialize` declares the `completions` capability alongside the three primitives.
+
 ## Auth and errors
 
-`initialize`, `ping`, `tools/list`, `resources/templates/list`, and `prompts/list` are open for discovery; they carry no engine data. Every call that returns engine data (`tools/call`, `resources/list`, `resources/read`, `prompts/get`) must carry `params.apiKey` matching the server's key (set via `--api-key` or `AGENT_TOOLS_API_KEY`), compared in constant time (SHA-256 digests + `timingSafeEqual`). A missing or wrong key returns a JSON-RPC error and nothing is executed or read. A server started without a key rejects every guarded call. The `initialize` result declares all three primitives: `tools`, `resources` (`subscribe: false`, `listChanged: false`), and `prompts` (`listChanged: false`).
+`initialize`, `ping`, `tools/list`, `resources/templates/list`, and `prompts/list` are open for discovery; they carry no engine data. Every call that returns engine data (`tools/call`, `resources/list`, `resources/read`, `prompts/get`, `completion/complete`) must carry `params.apiKey` matching the server's key (set via `--api-key` or `AGENT_TOOLS_API_KEY`), compared in constant time (SHA-256 digests + `timingSafeEqual`). A missing or wrong key returns a JSON-RPC error and nothing is executed or read. A server started without a key rejects every guarded call. The `initialize` result declares all three primitives plus completion: `tools`, `resources` (`subscribe: false`, `listChanged: false`), `prompts` (`listChanged: false`), and `completions`.
 
 Every `tools/call` failure is classified into one of five categories (exported as `TOOL_ERROR_TAXONOMY`), so an agent can branch on the category without parsing messages. Every error also carries a named code in `error.data.code`, and tool-call errors carry the category in `error.data.category`:
 
@@ -107,13 +131,13 @@ Every `tools/call` failure is classified into one of five categories (exported a
 | `TOOL_EXECUTION_FAILED` | domain code (below) | — (tool result) | the tool ran and the domain rejected it |
 | `RATE_LIMITED` | `RATE_LIMITED` | -32003 | the key's token bucket is empty; `error.data.retryAfterMs` says when to retry |
 
-Protocol-level errors outside `tools/call` keep their own codes: `PARSE_ERROR` (-32700, line is not valid JSON), `INVALID_REQUEST` (-32600, not a JSON-RPC 2.0 request object, batch arrays included), and `METHOD_NOT_FOUND` (-32601, unknown method, `resources/subscribe` included). Resource and prompt failures reuse the five categories above with surface-specific wire codes: `INVALID_RESOURCE_URI` (-32602, `INVALID_ARGUMENTS`) for malformed or traversal URIs, `RESOURCE_NOT_FOUND` (-32004, `TOOL_EXECUTION_FAILED`) for a well-formed URI with no record, `UNKNOWN_PROMPT` (-32002, `UNKNOWN_TOOL`) for an unknown prompt name, and `NOT_FOUND` (-32004, `TOOL_EXECUTION_FAILED`) when a prompt references a missing task. Unlike domain tool failures, these are delivered as JSON-RPC errors, matching how MCP clients expect resource and prompt reads to fail.
+Protocol-level errors outside `tools/call` keep their own codes: `PARSE_ERROR` (-32700, line is not valid JSON), `INVALID_REQUEST` (-32600, not a JSON-RPC 2.0 request object, batch arrays included), and `METHOD_NOT_FOUND` (-32601, unknown method, `resources/subscribe` included). Resource, prompt, pagination, and completion failures reuse the five categories above with surface-specific wire codes: `INVALID_CURSOR` (-32602, `INVALID_ARGUMENTS`) for tampered, stale, or cross-list cursors, `UNKNOWN_RESOURCE_TEMPLATE` (-32602, `INVALID_ARGUMENTS`) for completion against an undeclared template, `INVALID_RESOURCE_URI` (-32602, `INVALID_ARGUMENTS`) for malformed or traversal URIs, `RESOURCE_NOT_FOUND` (-32004, `TOOL_EXECUTION_FAILED`) for a well-formed URI with no record, `UNKNOWN_PROMPT` (-32002, `UNKNOWN_TOOL`) for an unknown prompt name, and `NOT_FOUND` (-32004, `TOOL_EXECUTION_FAILED`) when a prompt references a missing task. Unlike domain tool failures, these are delivered as JSON-RPC errors, matching how MCP clients expect resource and prompt reads to fail.
 
 Domain failures (illegal transition, unknown task id, invalid amounts) are returned as MCP tool errors: a normal result with `isError: true` and the named code (`INVALID_TRANSITION`, `NOT_FOUND`, `VALIDATION`) plus `category: "TOOL_EXECUTION_FAILED"` in `structuredContent`. Malformed input never crashes the process; messages without an `id` are treated as notifications and never answered.
 
 ## Audit log and rate limiting
 
-Every guarded attempt — tool call, resource read, prompt get; success, auth failure, unknown name, bad arguments, domain failure, rate-limited — appends one structured audit record: timestamp, action class (`TOOL_CALL`, `RESOURCE_READ`, or `PROMPT_GET`), key fingerprint (`sha256:` + first 16 hex of the key's SHA-256; the plaintext key is never stored), target label (tool or prompt name, or `resources/list` / `resource:<scheme>`; resource ids are never stored), a SHA-256 hash of the canonicalized arguments (argument values are never stored), the classified outcome, and the call duration. A real record from `npm run demo`:
+Every guarded attempt — tool call, resource read, prompt get, completion; success, auth failure, unknown name, bad arguments, domain failure, rate-limited — appends one structured audit record: timestamp, action class (`TOOL_CALL`, `RESOURCE_READ`, or `PROMPT_GET`), key fingerprint (`sha256:` + first 16 hex of the key's SHA-256; the plaintext key is never stored), target label (tool or prompt name, `resources/list` / `resource:<scheme>`, or `completion:prompt:<name>` / `completion:resource:<uriTemplate>`; resource ids are never stored), a SHA-256 hash of the canonicalized arguments (argument values are never stored), the classified outcome, and the call duration. A real record from `npm run demo`:
 
 ```json
 {"action":"TOOL_CALL","at":"2026-12-21T04:37:02.064Z","keyFingerprint":"sha256:c48a01f49fd0f2cc","tool":"task.create","argsHash":"sha256:8471c39cf1090923836c28665049fea3e4aecc27500a55db61683a4b2442bae3","outcome":"SUCCESS","durationMs":2,"seq":1}
@@ -121,7 +145,7 @@ Every guarded attempt — tool call, resource read, prompt get; success, auth fa
 
 Records live in a bounded ring (default capacity 1000, oldest evicted first, evictions counted in `auditLog.droppedCount`). Read them with `server.auditEntries()` or export NDJSON with `server.exportAuditNdjson()`; the demo prints the export at the end of its run.
 
-Authenticated calls pass a per-key token-bucket rate limiter before anything runs or is read (default: burst 60, refill 10/second; configure via `rateLimit: { capacity, refillPerSecond }`, or `rateLimit: false` to disable). Tool calls, resource reads, and prompt gets share the same per-key bucket. The check runs after authentication, so failed key attempts never consume a valid key's quota, and before execution, so an over-limit call returns `RATE_LIMITED` with `retryAfterMs` and does not run. Each key fingerprint gets its own bucket.
+Authenticated calls pass a per-key token-bucket rate limiter before anything runs or is read (default: burst 60, refill 10/second; configure via `rateLimit: { capacity, refillPerSecond }`, or `rateLimit: false` to disable). Tool calls, resource reads, prompt gets, and completions share the same per-key bucket. The check runs after authentication, so failed key attempts never consume a valid key's quota, and before execution, so an over-limit call returns `RATE_LIMITED` with `retryAfterMs` and does not run. Each key fingerprint gets its own bucket.
 
 ## Design notes
 
@@ -135,7 +159,8 @@ Authenticated calls pass a per-key token-bucket rate limiter before anything run
 - **In-memory only.** State lives in the server process; restarting loses every task. No persistence, no multi-connection sharing — one stdio client per process.
 - **Audit and rate limiting are per-process.** The audit ring is observability for one process, not a persistent SIEM: export NDJSON and ship it elsewhere if you need retention or tamper evidence. Rate-limit buckets reset on restart and are not shared across processes; the limiter runs after authentication, so it does not throttle credential-guessing attempts (those are audited as `AUTH_FAILED` with the presented key's fingerprint).
 - **Per-call API key is a demo-grade guard.** Standard MCP clients do not send a per-call `apiKey`, so out of the box this server is best driven by custom agent harnesses or the Inspector's manual calls. It demonstrates the auth *shape* (constant-time check, fail-closed, no execution on rejection), not a production auth story.
-- **Protocol subset.** All three MCP primitives are implemented (`tools/*`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get`), but there is no `resources/subscribe` push, no `listChanged` notifications, no sampling, and no streamable HTTP transport. Protocol version is pinned to `2024-11-05`. Resources are in-process snapshots: an `audit://recent` read returns the ring as of the read, excluding the audit record that read itself appends.
+- **Protocol subset.** All three MCP primitives are implemented (`tools/*`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get`) plus `completion/complete` and cursor pagination on every list, but there is no `resources/subscribe` push, no `listChanged` notifications, no sampling, and no streamable HTTP transport. Protocol version is pinned to `2024-11-05`. Resources are in-process snapshots: an `audit://recent` read returns the ring as of the read, excluding the audit record that read itself appends.
+- **Pagination is in-process offset encoding, not a session.** Cursors page over the list as it stands at call time; the embedded fingerprint detects a list that changed between pages (fail-closed `INVALID_CURSOR`) but is an integrity check, not a signature — anyone who can see the list can recompute it, and it grants nothing: guarded lists re-check the API key on every page. Completion candidates are equally in-process: existing task ids, one declared focus vocabulary, and existing resource URI segments, nothing fetched from outside.
 - **Prompt arguments are inserted verbatim.** Template rendering embeds the caller's `focus`/`reviewer` strings and the task title exactly as supplied; the caller owns that content, as with any prompt template system.
 
 ## License

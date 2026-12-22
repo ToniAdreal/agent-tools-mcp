@@ -4,15 +4,25 @@
  *
  * Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`,
  * `resources/list`, `resources/templates/list`, `resources/read`,
- * `prompts/list`, and `prompts/get` — the three MCP primitives (tools,
- * resources, prompts). `resources/subscribe` is deliberately not
- * implemented and returns METHOD_NOT_FOUND. Messages without an `id`
- * are notifications and are never answered.
+ * `prompts/list`, `prompts/get`, and `completion/complete` — the three
+ * MCP primitives (tools, resources, prompts) plus argument completion.
+ * `resources/subscribe` is deliberately not implemented and returns
+ * METHOD_NOT_FOUND. Messages without an `id` are notifications and are
+ * never answered.
+ *
+ * All four list methods share cursor pagination (see `pagination.ts`):
+ * an opaque cursor encodes the next offset plus a fingerprint of the
+ * full list, `params.pageSize` is clamped to the server's configured
+ * maximum, the last page omits `nextCursor`, and a tampered, stale, or
+ * cross-list cursor fails closed with `INVALID_CURSOR` (-32602).
+ * `completion/complete` prefix-completes prompt arguments and resource
+ * template variables from declared candidate sets and existing
+ * resource URI segments, capped with a `hasMore` flag.
  *
  * Discovery lists that carry no engine data (`tools/list`,
  * `resources/templates/list`, `prompts/list`) are open. Everything
  * that returns engine data (`tools/call`, `resources/list`,
- * `resources/read`, `prompts/get`) requires a per-call API key
+ * `resources/read`, `prompts/get`, `completion/complete`) requires a per-call API key
  * (`params.apiKey`) checked in constant time against the key the
  * server was constructed with; a missing or wrong key returns a
  * JSON-RPC error and nothing executes or is read.
@@ -63,12 +73,18 @@ import {
   findPrompt,
   listResources,
   parseResourceUri,
+  promptArgumentCandidates,
   renderPrompt,
+  resourceTemplateCandidates,
   validatePromptArguments,
 } from "./surface.js";
+import { DEFAULT_MAX_PAGE_SIZE, InvalidCursorError, paginate } from "./pagination.js";
 
 export const PROTOCOL_VERSION = "2024-11-05";
-export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.3.0" } as const;
+export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.4.0" } as const;
+
+/** Hard cap on values one `completion/complete` response may carry. */
+export const COMPLETION_MAX_VALUES = 100;
 
 /** JSON-RPC code for a well-formed resource URI whose record does not exist. */
 export const RESOURCE_NOT_FOUND_CODE = -32004;
@@ -233,6 +249,17 @@ export interface McpServerOptions {
    * Pass `false` to disable rate limiting (auditing stays on).
    */
   rateLimit?: RateLimitOptions | false;
+  /**
+   * Maximum items one list page may return; a client's `pageSize`
+   * above this is clamped to it, and it is also the default page
+   * size. Default 50.
+   */
+  maxPageSize?: number;
+  /**
+   * Maximum values one `completion/complete` response carries before
+   * `hasMore` is set. Default (and hard ceiling) 100.
+   */
+  maxCompletionValues?: number;
   /** Millisecond clock for audit timestamps, durations, and refill. */
   now?: () => number;
 }
@@ -243,11 +270,29 @@ export class McpServer {
   readonly rateLimiter: TokenBucketRateLimiter | null;
   private readonly apiKey: string | undefined;
   private readonly now: () => number;
+  private readonly maxPageSize: number;
+  private readonly maxCompletionValues: number;
 
   constructor(options: McpServerOptions = {}) {
     this.engine = options.engine ?? new AgentToolsEngine();
     this.apiKey = options.apiKey;
     this.now = options.now ?? (() => Date.now());
+    const maxPageSize = options.maxPageSize ?? DEFAULT_MAX_PAGE_SIZE;
+    if (!Number.isInteger(maxPageSize) || maxPageSize < 1) {
+      throw new Error(`maxPageSize must be a positive integer, got ${String(maxPageSize)}`);
+    }
+    this.maxPageSize = maxPageSize;
+    const maxCompletionValues = options.maxCompletionValues ?? COMPLETION_MAX_VALUES;
+    if (
+      !Number.isInteger(maxCompletionValues) ||
+      maxCompletionValues < 1 ||
+      maxCompletionValues > COMPLETION_MAX_VALUES
+    ) {
+      throw new Error(
+        `maxCompletionValues must be an integer between 1 and ${COMPLETION_MAX_VALUES}, got ${String(maxCompletionValues)}`,
+      );
+    }
+    this.maxCompletionValues = maxCompletionValues;
     this.auditLog =
       options.auditLog ??
       new AuditLog(options.auditCapacity !== undefined ? { capacity: options.auditCapacity } : {});
@@ -300,27 +345,95 @@ export class McpServer {
             tools: {},
             resources: { subscribe: false, listChanged: false },
             prompts: { listChanged: false },
+            completions: {},
           },
           serverInfo: SERVER_INFO,
         });
       case "ping":
         return result(id, {});
       case "tools/list":
-        return result(id, { tools: TOOLS });
+        return this.openList(id, "tools/list", "tools", TOOLS, params);
       case "tools/call":
         return this.callTool(id, params);
       case "resources/list":
         return this.listResources(id, params);
       case "resources/templates/list":
-        return result(id, { resourceTemplates: RESOURCE_TEMPLATES });
+        return this.openList(id, "resources/templates/list", "resourceTemplates", RESOURCE_TEMPLATES, params);
       case "resources/read":
         return this.readResource(id, params);
       case "prompts/list":
-        return result(id, { prompts: PROMPTS });
+        return this.openList(id, "prompts/list", "prompts", PROMPTS, params);
       case "prompts/get":
         return this.getPrompt(id, params);
+      case "completion/complete":
+        return this.complete(id, params);
       default:
         return rpcError(id, -32601, "METHOD_NOT_FOUND", `unknown method: ${method}`);
+    }
+  }
+
+  /**
+   * Validate the pagination params shared by all four list methods.
+   * Returns the cursor/pageSize pair, or an error message. Unknown
+   * keys are rejected fail-closed, as everywhere else on this server;
+   * `apiKey` is allowed (and ignored) on the open lists so a client
+   * can send one params shape everywhere.
+   */
+  private parsePageParams(
+    params: unknown,
+  ): { cursor?: string; pageSize?: number } | { error: string } {
+    if (params === undefined) return {};
+    if (!isRecord(params)) return { error: "list params must be an object" };
+    for (const key of Object.keys(params)) {
+      if (key !== "cursor" && key !== "pageSize" && key !== "apiKey") {
+        return { error: `unknown argument: ${key}` };
+      }
+    }
+    if (params.cursor !== undefined && typeof params.cursor !== "string") {
+      return { error: "cursor must be a string" };
+    }
+    if (
+      params.pageSize !== undefined &&
+      (typeof params.pageSize !== "number" ||
+        !Number.isInteger(params.pageSize) ||
+        params.pageSize < 1)
+    ) {
+      return { error: "pageSize must be a positive integer" };
+    }
+    return {
+      ...(params.cursor !== undefined ? { cursor: params.cursor as string } : {}),
+      ...(params.pageSize !== undefined ? { pageSize: params.pageSize as number } : {}),
+    };
+  }
+
+  /** One page of an open discovery list (`tools`/`resourceTemplates`/`prompts`). */
+  private openList<T>(
+    id: JsonRpcId,
+    method: string,
+    field: string,
+    items: readonly T[],
+    params: unknown,
+  ): string {
+    const page = this.parsePageParams(params);
+    if ("error" in page) {
+      return rpcError(id, -32602, "INVALID_PARAMS", page.error, {
+        category: "INVALID_ARGUMENTS",
+      });
+    }
+    try {
+      const { items: pageItems, nextCursor } = paginate(method, items, {
+        ...page,
+        maxPageSize: this.maxPageSize,
+      });
+      return result(id, {
+        [field]: pageItems,
+        ...(nextCursor !== undefined ? { nextCursor } : {}),
+      });
+    } catch (err) {
+      if (err instanceof InvalidCursorError) {
+        return rpcError(id, -32602, err.code, err.message, { category: "INVALID_ARGUMENTS" });
+      }
+      throw err;
     }
   }
 
@@ -407,31 +520,34 @@ export class McpServer {
         "INVALID_PARAMS",
       );
     }
-    const record = isRecord(params) ? params : {};
-    for (const key of Object.keys(record)) {
-      if (key !== "apiKey" && key !== "cursor") {
-        return finish(
-          rpcError(id, -32602, "INVALID_PARAMS", `unknown argument: ${key}`, {
-            category: "INVALID_ARGUMENTS",
-          }),
-          "INVALID_ARGUMENTS",
-          "INVALID_PARAMS",
-        );
-      }
-    }
-    if (record.cursor !== undefined && typeof record.cursor !== "string") {
+    const page = this.parsePageParams(params);
+    if ("error" in page) {
       return finish(
-        rpcError(id, -32602, "INVALID_PARAMS", "cursor must be a string", {
-          category: "INVALID_ARGUMENTS",
-        }),
+        rpcError(id, -32602, "INVALID_PARAMS", page.error, { category: "INVALID_ARGUMENTS" }),
         "INVALID_ARGUMENTS",
         "INVALID_PARAMS",
       );
     }
-    // Single page: the full concrete list is returned and no
-    // nextCursor is issued, so a client-supplied cursor is accepted
-    // for shape compatibility and otherwise ignored.
-    return finish(result(id, { resources: listResources(this.engine.listTasks()) }), "SUCCESS");
+    try {
+      const { items, nextCursor } = paginate(
+        "resources/list",
+        listResources(this.engine.listTasks()),
+        { ...page, maxPageSize: this.maxPageSize },
+      );
+      return finish(
+        result(id, { resources: items, ...(nextCursor !== undefined ? { nextCursor } : {}) }),
+        "SUCCESS",
+      );
+    } catch (err) {
+      if (err instanceof InvalidCursorError) {
+        return finish(
+          rpcError(id, -32602, err.code, err.message, { category: "INVALID_ARGUMENTS" }),
+          "INVALID_ARGUMENTS",
+          err.code,
+        );
+      }
+      throw err;
+    }
   }
 
   private readResource(id: JsonRpcId, params: unknown): string {
@@ -599,6 +715,124 @@ export class McpServer {
       }
       throw err;
     }
+  }
+
+  /**
+   * `completion/complete`: prefix-complete a prompt argument
+   * (`ref: { type: "ref/prompt", name }`) or a resource template
+   * variable (`ref: { type: "ref/resource", uri }`) against the
+   * candidate sets in `surface.ts`. Completion returns engine data
+   * (existing task ids), so it is guarded and audited like the
+   * surface it completes for: `PROMPT_GET` for prompt refs,
+   * `RESOURCE_READ` for resource refs, with the usual outcome
+   * categories. Values are capped at `maxCompletionValues`; `total`
+   * counts every prefix match and `hasMore` says the cap cut some.
+   */
+  private complete(id: JsonRpcId, params: unknown): string {
+    const record = isRecord(params) ? params : undefined;
+    const ref = record !== undefined && isRecord(record.ref) ? record.ref : undefined;
+    const isPromptRef = ref?.type === "ref/prompt";
+    const target =
+      ref === undefined
+        ? "(missing)"
+        : isPromptRef
+          ? `completion:prompt:${typeof ref.name === "string" ? ref.name : "(missing)"}`
+          : `completion:resource:${typeof ref.uri === "string" ? ref.uri : "(missing)"}`;
+    const { keyFingerprint, finish } = this.beginAudited(
+      params,
+      isPromptRef ? "PROMPT_GET" : "RESOURCE_READ",
+      target,
+      record !== undefined ? { ref: record.ref ?? null, argument: record.argument ?? null } : null,
+    );
+    const invalid = (message: string, code = "INVALID_PARAMS"): string =>
+      finish(
+        rpcError(id, -32602, code, message, { category: "INVALID_ARGUMENTS" }),
+        "INVALID_ARGUMENTS",
+        code,
+      );
+    if (record === undefined || ref === undefined) {
+      return invalid("completion/complete requires params.ref");
+    }
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    if (blocked !== null) return blocked;
+    for (const key of Object.keys(record)) {
+      if (key !== "ref" && key !== "argument" && key !== "context" && key !== "apiKey") {
+        return invalid(`unknown argument: ${key}`);
+      }
+    }
+    if (record.context !== undefined) {
+      const context = record.context;
+      if (!isRecord(context)) return invalid("params.context must be an object");
+      for (const key of Object.keys(context)) {
+        if (key !== "arguments") return invalid(`unknown context argument: ${key}`);
+      }
+      if (context.arguments !== undefined) {
+        if (!isRecord(context.arguments)) return invalid("params.context.arguments must be an object");
+        for (const value of Object.values(context.arguments)) {
+          if (typeof value !== "string") return invalid("params.context.arguments values must be strings");
+        }
+      }
+    }
+    const argument = isRecord(record.argument) ? record.argument : undefined;
+    if (
+      argument === undefined ||
+      typeof argument.name !== "string" ||
+      argument.name === "" ||
+      typeof argument.value !== "string"
+    ) {
+      return invalid("completion/complete requires params.argument { name, value }");
+    }
+    for (const key of Object.keys(argument)) {
+      if (key !== "name" && key !== "value") return invalid(`unknown argument field: ${key}`);
+    }
+    const tasks = this.engine.listTasks();
+    let candidates: string[] | undefined;
+    if (isPromptRef) {
+      for (const key of Object.keys(ref)) {
+        if (key !== "type" && key !== "name") return invalid(`unknown ref field: ${key}`);
+      }
+      if (typeof ref.name !== "string" || ref.name === "") {
+        return invalid("ref/prompt requires ref.name");
+      }
+      if (findPrompt(ref.name) === undefined) {
+        return finish(
+          rpcError(id, -32002, "UNKNOWN_PROMPT", `unknown prompt: ${ref.name}`, {
+            category: "UNKNOWN_TOOL",
+          }),
+          "UNKNOWN_TOOL",
+          "UNKNOWN_PROMPT",
+        );
+      }
+      candidates = promptArgumentCandidates(ref.name, argument.name, tasks);
+      if (candidates === undefined) {
+        return invalid(`unknown argument for prompt ${ref.name}: ${argument.name}`);
+      }
+    } else if (ref.type === "ref/resource") {
+      for (const key of Object.keys(ref)) {
+        if (key !== "type" && key !== "uri") return invalid(`unknown ref field: ${key}`);
+      }
+      if (typeof ref.uri !== "string" || ref.uri === "") {
+        return invalid("ref/resource requires ref.uri");
+      }
+      if (!RESOURCE_TEMPLATES.some((t) => t.uriTemplate === ref.uri)) {
+        return invalid(`unknown resource template: ${ref.uri}`, "UNKNOWN_RESOURCE_TEMPLATE");
+      }
+      candidates = resourceTemplateCandidates(ref.uri, argument.name, tasks);
+      if (candidates === undefined) {
+        return invalid(`template ${ref.uri} has no variable: ${argument.name}`);
+      }
+    } else {
+      return invalid(`unknown ref type: ${String(ref.type)}`);
+    }
+    const prefix = argument.value;
+    const matches = candidates.filter((candidate) => candidate.startsWith(prefix));
+    const values = matches.slice(0, this.maxCompletionValues);
+    return finish(
+      result(id, {
+        completion: { values, total: matches.length, hasMore: matches.length > values.length },
+      }),
+      "SUCCESS",
+    );
   }
 
   private callTool(id: JsonRpcId, params: unknown): string {

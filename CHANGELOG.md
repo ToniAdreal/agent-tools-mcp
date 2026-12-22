@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Cursor pagination on all four list methods (`tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`): opaque cursors encode the next offset plus a fingerprint of the full list, `params.pageSize` is clamped to the configured `maxPageSize` (default 50, also the default page size), the last page omits `nextCursor`, and tampered, stale (list changed between pages), or cross-list cursors fail closed with `INVALID_CURSOR` (-32602). New `src/pagination.ts` (`paginate`/`encodeCursor`/`decodeCursor`/`listFingerprint`, exported).
+- `completion/complete`: prefix completion for prompt arguments (`taskId` from existing task ids, `dispute-brief` `focus` from a declared vocabulary, `reviewer` deliberately empty) and resource template variables (segments of existing concrete resources), capped at `maxCompletionValues` (default/hard ceiling 100) with `total` and `hasMore`. Guarded by the per-call API key and audited under the completed surface's action (`PROMPT_GET`/`RESOURCE_READ`); unknown prompts return `UNKNOWN_PROMPT` (-32002), unknown templates `UNKNOWN_RESOURCE_TEMPLATE` (-32602).
+- `initialize` now also declares the `completions` capability. Demo pages through `tools/list` and runs both completion ref shapes. Test suite grows 54 → 72, including a mutation check that removing the cursor fingerprint validation turns the tampered-cursor test red.
+
 ## 0.3.0
 
 - MCP Resources surface: `resources/list`, `resources/templates/list`, and `resources/read` expose URI-addressed read-only views (`task://<taskId>`, `settlement://<taskId>`, `audit://recent[/<limit>]`) served from the same engine state as the tools. URI parsing is fail-closed (scheme allowlist, single-segment ids, traversal/encoding rejected with `INVALID_RESOURCE_URI`); missing records return `RESOURCE_NOT_FOUND` (-32004).
