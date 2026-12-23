@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Client-capability negotiation (`src/client.ts`): `initialize` capabilities gate the two server-initiated requests, fail-closed when undeclared. `elicitation/create` form mode with a validated flat-primitive requested-schema subset (string enum/length/pattern, numeric bounds, boolean, required), accept content re-validated against the sent schema, decline/cancel carrying no content, named timeout (`ELICITATION_TIMEOUT`). `handleLineAsync` elicits missing `task.create` fields after auth verification; decline/cancel never executes the tool.
+- `roots/list` fetching with cache + `notifications/roots/list_changed` invalidation; roots must be local `file://` URIs. New `workspace.readText` tool scoped to declared roots (lexical + realpath checks, so `..` traversal and symlink escapes are refused; 64 KiB read cap).
+- Audit actions `ELICITATION` / `ROOTS_LIST` record schema/URI hashes and the three-state outcome only — never user input or root paths. The stdio entry point is now bidirectional (`srv-<n>` ids for server-initiated requests). Demo exercises elicitation and roots. Test suite grows 72 → 85.
+
 ## 0.4.0
 
 - Cursor pagination on all four list methods (`tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`): opaque cursors encode the next offset plus a fingerprint of the full list, `params.pageSize` is clamped to the configured `maxPageSize` (default 50, also the default page size), the last page omits `nextCursor`, and tampered, stale (list changed between pages), or cross-list cursors fail closed with `INVALID_CURSOR` (-32602). New `src/pagination.ts` (`paginate`/`encodeCursor`/`decodeCursor`/`listFingerprint`, exported).

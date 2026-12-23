@@ -15,6 +15,16 @@
  * full list, `params.pageSize` is clamped to the server's configured
  * maximum, the last page omits `nextCursor`, and a tampered, stale, or
  * cross-list cursor fails closed with `INVALID_CURSOR` (-32602).
+ * Client capabilities declared in `initialize` gate the two
+ * server-initiated requests (see `client.ts`): `elicitation/create`
+ * asks the user for structured input (used by `handleLineAsync` to
+ * fill missing `task.create` fields; decline/cancel never executes
+ * the tool, accepted content is re-validated against the requested
+ * schema), and `roots/list` scopes the `workspace.readText` file
+ * tool to declared workspace roots. Undeclared capabilities fail
+ * closed. Both round-trips are audited without recording user input
+ * or root paths (schema hash / URI hash only).
+ *
  * `completion/complete` prefix-completes prompt arguments and resource
  * template variables from declared candidate sets and existing
  * resource URI segments, capped with a `hasMore` flag.
@@ -52,6 +62,21 @@
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  ClientCapabilityError,
+  NO_CLIENT_CAPABILITIES,
+  elicitationSchemaHash,
+  parseClientCapabilities,
+  parseRootsResult,
+  resolveWithinRoots,
+  validateElicitationResult,
+  validateElicitationSchema,
+  type ClientCapabilities,
+  type ElicitationResult,
+  type ElicitationSchema,
+  type WorkspaceRoot,
+} from "./client.js";
 import { AgentToolsEngine, EngineError, TASK_EVENTS } from "./engine.js";
 import {
   AuditLog,
@@ -81,7 +106,10 @@ import {
 import { DEFAULT_MAX_PAGE_SIZE, InvalidCursorError, paginate } from "./pagination.js";
 
 export const PROTOCOL_VERSION = "2024-11-05";
-export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.4.0" } as const;
+export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.5.0" } as const;
+
+/** Default ceiling for one `workspace.readText` read (64 KiB). */
+export const WORKSPACE_READ_MAX_BYTES = 65536;
 
 /** Hard cap on values one `completion/complete` response may carry. */
 export const COMPLETION_MAX_VALUES = 100;
@@ -148,6 +176,20 @@ export const TOOLS: ToolDefinition[] = [
         currency: { type: "string", pattern: "^[A-Z]{3}$" },
       },
       required: ["amountCents"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "workspace.readText",
+    description:
+      "Read a UTF-8 text file inside a client-declared workspace root (roots/list). Paths resolving outside every root, including via symlinks, are refused. Requires the client to have declared the roots capability and the server to have fetched roots.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        maxBytes: { type: "integer", minimum: 1, maximum: WORKSPACE_READ_MAX_BYTES },
+      },
+      required: ["path"],
       additionalProperties: false,
     },
   },
@@ -262,6 +304,17 @@ export interface McpServerOptions {
   maxCompletionValues?: number;
   /** Millisecond clock for audit timestamps, durations, and refill. */
   now?: () => number;
+  /**
+   * Transport for server-initiated client requests
+   * (`elicitation/create`, `roots/list`): sends one JSON-RPC request
+   * to the connected client and resolves with its `result`. The stdio
+   * entry point wires this to the same newline channel; in-process
+   * embedders inject their own. Without it, elicitation and roots
+   * fail closed even when the client declared the capabilities.
+   */
+  clientRequest?: (method: string, params: unknown) => Promise<unknown>;
+  /** Timeout for one client request (elicitation/roots). Default 120000. */
+  clientRequestTimeoutMs?: number;
 }
 
 export class McpServer {
@@ -272,6 +325,10 @@ export class McpServer {
   private readonly now: () => number;
   private readonly maxPageSize: number;
   private readonly maxCompletionValues: number;
+  private readonly clientRequest: McpServerOptions["clientRequest"];
+  private readonly clientRequestTimeoutMs: number;
+  private capabilities: ClientCapabilities = { ...NO_CLIENT_CAPABILITIES };
+  private rootsCache: WorkspaceRoot[] | null = null;
 
   constructor(options: McpServerOptions = {}) {
     this.engine = options.engine ?? new AgentToolsEngine();
@@ -293,6 +350,14 @@ export class McpServer {
       );
     }
     this.maxCompletionValues = maxCompletionValues;
+    this.clientRequest = options.clientRequest;
+    const clientRequestTimeoutMs = options.clientRequestTimeoutMs ?? 120000;
+    if (!Number.isInteger(clientRequestTimeoutMs) || clientRequestTimeoutMs < 1) {
+      throw new Error(
+        `clientRequestTimeoutMs must be a positive integer, got ${String(clientRequestTimeoutMs)}`,
+      );
+    }
+    this.clientRequestTimeoutMs = clientRequestTimeoutMs;
     this.auditLog =
       options.auditLog ??
       new AuditLog(options.auditCapacity !== undefined ? { capacity: options.auditCapacity } : {});
@@ -326,7 +391,12 @@ export class McpServer {
     const hasId = "id" in parsed && parsed.id !== undefined;
     const id: JsonRpcId =
       typeof parsed.id === "string" || typeof parsed.id === "number" ? parsed.id : null;
-    if (!hasId) return null; // notification: never answered
+    if (!hasId) {
+      // The one notification with state: the client's roots changed,
+      // so the cached scope is stale until the next roots/list.
+      if (parsed.method === "notifications/roots/list_changed") this.rootsCache = null;
+      return null; // notification: never answered
+    }
     try {
       return this.dispatch(id, parsed.method, parsed.params);
     } catch (err) {
@@ -339,6 +409,8 @@ export class McpServer {
   private dispatch(id: JsonRpcId, method: string, params: unknown): string {
     switch (method) {
       case "initialize":
+        this.capabilities = parseClientCapabilities(params);
+        this.rootsCache = null;
         return result(id, {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: {
@@ -835,6 +907,239 @@ export class McpServer {
     );
   }
 
+  /** Client capabilities as negotiated in the last `initialize` (all false before it). */
+  clientCapabilities(): ClientCapabilities {
+    return { ...this.capabilities };
+  }
+
+  /** Roots from the last successful `roots/list`, or null when never fetched / invalidated. */
+  cachedRoots(): WorkspaceRoot[] | null {
+    return this.rootsCache === null ? null : this.rootsCache.map((r) => ({ ...r }));
+  }
+
+  private auditClientRequest(
+    action: "ELICITATION" | "ROOTS_LIST",
+    target: string,
+    argsHash: string,
+    startedAtMs: number,
+    outcome: ToolCallOutcome,
+    errorCode?: string,
+  ): void {
+    this.auditLog.append({
+      at: new Date(startedAtMs).toISOString(),
+      action,
+      keyFingerprint: "none",
+      tool: target,
+      argsHash,
+      outcome,
+      durationMs: Math.max(0, this.now() - startedAtMs),
+      ...(errorCode !== undefined ? { errorCode } : {}),
+    });
+  }
+
+  private async requestClient(
+    method: string,
+    params: unknown,
+    timeoutCode: string,
+  ): Promise<unknown> {
+    if (this.clientRequest === undefined) {
+      throw new ClientCapabilityError(
+        "CLIENT_TRANSPORT_UNAVAILABLE",
+        `no client transport is wired, so ${method} cannot be sent`,
+      );
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.clientRequest(method, params),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new ClientCapabilityError(
+                  timeoutCode,
+                  `${method} timed out after ${this.clientRequestTimeoutMs}ms`,
+                ),
+              ),
+            this.clientRequestTimeoutMs,
+          );
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Ask the user for structured input via `elicitation/create`.
+   * Fail-closed at every step: undeclared form capability or missing
+   * transport throws before anything is sent, a requested schema
+   * outside the supported subset throws before sending, and the
+   * client's answer is re-validated against that schema. The audit
+   * record carries the schema hash and the three-state outcome only
+   * — never the user's input.
+   */
+  async elicit(message: string, requestedSchema: ElicitationSchema): Promise<ElicitationResult> {
+    const schema = validateElicitationSchema(requestedSchema);
+    const schemaHash = elicitationSchemaHash(schema);
+    const startedAtMs = this.now();
+    try {
+      if (typeof message !== "string" || message === "") {
+        throw new ClientCapabilityError(
+          "ELICITATION_INVALID_SCHEMA",
+          "elicitation message must be a non-empty string",
+        );
+      }
+      if (!this.capabilities.elicitationForm) {
+        throw new ClientCapabilityError(
+          "ELICITATION_NOT_SUPPORTED",
+          "client did not declare the elicitation form capability in initialize",
+        );
+      }
+      const raw = await this.requestClient(
+        "elicitation/create",
+        { message, requestedSchema: schema },
+        "ELICITATION_TIMEOUT",
+      );
+      const validated = validateElicitationResult(raw, schema);
+      this.auditClientRequest(
+        "ELICITATION",
+        `elicitation:create:${validated.action}`,
+        schemaHash,
+        startedAtMs,
+        "SUCCESS",
+      );
+      return validated;
+    } catch (err) {
+      const code = err instanceof ClientCapabilityError ? err.code : "ELICITATION_FAILED";
+      this.auditClientRequest(
+        "ELICITATION",
+        "elicitation:create:error",
+        schemaHash,
+        startedAtMs,
+        "TOOL_EXECUTION_FAILED",
+        code,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * Fetch (and cache) the client's workspace roots via `roots/list`.
+   * The cache is invalidated by `notifications/roots/list_changed`
+   * and by a fresh `initialize`; pass `force` to refetch anyway.
+   * Undeclared roots capability fails closed before sending.
+   */
+  async listRoots(force = false): Promise<WorkspaceRoot[]> {
+    if (!force && this.rootsCache !== null) return this.rootsCache.map((r) => ({ ...r }));
+    const startedAtMs = this.now();
+    try {
+      if (!this.capabilities.roots) {
+        throw new ClientCapabilityError(
+          "ROOTS_NOT_SUPPORTED",
+          "client did not declare the roots capability in initialize",
+        );
+      }
+      const raw = await this.requestClient("roots/list", {}, "ROOTS_TIMEOUT");
+      const roots = parseRootsResult(raw);
+      this.rootsCache = roots;
+      this.auditClientRequest(
+        "ROOTS_LIST",
+        "roots/list",
+        hashArguments({ rootUris: roots.map((r) => r.uri) }),
+        startedAtMs,
+        "SUCCESS",
+      );
+      return roots.map((r) => ({ ...r }));
+    } catch (err) {
+      const code = err instanceof ClientCapabilityError ? err.code : "ROOTS_FAILED";
+      this.auditClientRequest(
+        "ROOTS_LIST",
+        "roots/list",
+        hashArguments(null),
+        startedAtMs,
+        "TOOL_EXECUTION_FAILED",
+        code,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * Async entry point: identical to `handleLine`, except a
+   * `task.create` call missing `title` and/or `amountCents` first
+   * elicits the missing fields from the user when the client
+   * declared elicitation form support. Auth is verified before the
+   * user is prompted (an unauthenticated call never elicits), the
+   * elicited values merge into the arguments and the call then runs
+   * through the normal audited, rate-limited path. Decline/cancel
+   * returns a tool error and the tool never executes.
+   */
+  async handleLineAsync(line: string): Promise<string | null> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return this.handleLine(line);
+    }
+    if (
+      !isRecord(parsed) ||
+      parsed.method !== "tools/call" ||
+      !isRecord(parsed.params) ||
+      parsed.params.name !== "task.create" ||
+      !this.capabilities.elicitationForm ||
+      this.clientRequest === undefined ||
+      !verifyApiKey(this.apiKey, parsed.params.apiKey)
+    ) {
+      return this.handleLine(line);
+    }
+    const args = isRecord(parsed.params.arguments) ? parsed.params.arguments : {};
+    const missing = (["title", "amountCents"] as const).filter((f) => args[f] === undefined);
+    if (missing.length === 0) return this.handleLine(line);
+    const properties: ElicitationSchema["properties"] = {};
+    if (missing.includes("title")) {
+      properties.title = { type: "string", title: "Task title", minLength: 1, maxLength: 200 };
+    }
+    if (missing.includes("amountCents")) {
+      properties.amountCents = {
+        type: "integer",
+        title: "Amount (cents)",
+        minimum: 0,
+      };
+    }
+    const id: JsonRpcId =
+      typeof parsed.id === "string" || typeof parsed.id === "number" ? parsed.id : null;
+    let elicited: ElicitationResult;
+    try {
+      elicited = await this.elicit(
+        `task.create is missing ${missing.join(" and ")}; please provide ${missing.length === 1 ? "it" : "them"}.`,
+        { type: "object", properties, required: [...missing] },
+      );
+    } catch (err) {
+      const code = err instanceof ClientCapabilityError ? err.code : "ELICITATION_FAILED";
+      const message = err instanceof Error ? err.message : "elicitation failed";
+      return result(id, toolError(code, message));
+    }
+    if (elicited.action !== "accept") {
+      const code = elicited.action === "decline" ? "ELICITATION_DECLINED" : "ELICITATION_CANCELLED";
+      const { finish } = this.beginAudited(parsed.params, "TOOL_CALL", "task.create", args);
+      return finish(
+        result(id, toolError(code, `user ${elicited.action}d the elicitation; task.create did not run`)),
+        "TOOL_EXECUTION_FAILED",
+        code,
+      );
+    }
+    const merged = {
+      ...parsed,
+      params: {
+        ...parsed.params,
+        arguments: { ...args, ...(elicited.content ?? {}) },
+      },
+    };
+    return this.handleLine(JSON.stringify(merged));
+  }
+
   private callTool(id: JsonRpcId, params: unknown): string {
     const toolName =
       isRecord(params) && typeof params.name === "string" ? params.name : "(missing)";
@@ -905,6 +1210,46 @@ export class McpServer {
           });
           return finish(result(id, toolSuccess(quote)), "SUCCESS");
         }
+        case "workspace.readText": {
+          checkKeys(args, ["path", "maxBytes"]);
+          const maxBytes = optInt(args, "maxBytes") ?? WORKSPACE_READ_MAX_BYTES;
+          if (maxBytes < 1 || maxBytes > WORKSPACE_READ_MAX_BYTES) {
+            throw new ParamError(`maxBytes must be between 1 and ${WORKSPACE_READ_MAX_BYTES}`);
+          }
+          const roots = this.rootsCache ?? [];
+          // Lexical scope first, then realpath scope so a symlink
+          // inside a root cannot point the read outside it.
+          const scoped = resolveWithinRoots(reqString(args, "path"), roots);
+          let real: string;
+          try {
+            real = realpathSync(scoped);
+          } catch {
+            throw new ClientCapabilityError("WORKSPACE_FILE_NOT_FOUND", `no such file: ${args.path as string}`);
+          }
+          const realRoots = roots.map((r) => {
+            try {
+              return { ...r, path: realpathSync(r.path) };
+            } catch {
+              return r;
+            }
+          });
+          resolveWithinRoots(real, realRoots);
+          const stat = statSync(real);
+          if (!stat.isFile()) {
+            throw new ClientCapabilityError("WORKSPACE_NOT_A_FILE", `not a regular file: ${args.path as string}`);
+          }
+          if (stat.size > maxBytes) {
+            throw new ClientCapabilityError(
+              "WORKSPACE_FILE_TOO_LARGE",
+              `file is ${stat.size} bytes, over the ${maxBytes}-byte read cap`,
+            );
+          }
+          const text = readFileSync(real, "utf8");
+          return finish(
+            result(id, toolSuccess({ path: real, bytes: stat.size, text })),
+            "SUCCESS",
+          );
+        }
         case "settlement.status": {
           checkKeys(args, ["taskId"]);
           return finish(
@@ -929,7 +1274,7 @@ export class McpServer {
           "INVALID_PARAMS",
         );
       }
-      if (err instanceof EngineError) {
+      if (err instanceof EngineError || err instanceof ClientCapabilityError) {
         return finish(result(id, toolError(err.code, err.message)), "TOOL_EXECUTION_FAILED", err.code);
       }
       const message = err instanceof Error ? err.message : "internal error";

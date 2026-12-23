@@ -4,6 +4,12 @@
  * The API key comes from `--api-key <key>` or the AGENT_TOOLS_API_KEY
  * environment variable. Without a key the server still answers
  * initialize/tools/list, but every tools/call is rejected.
+ *
+ * The channel is bidirectional: server-initiated requests
+ * (`elicitation/create`, `roots/list`) go out on stdout with
+ * `srv-<n>` ids, and incoming lines that are responses to them
+ * (an `id` plus `result`/`error`, no `method`) resolve the pending
+ * request instead of being dispatched as calls.
  */
 import { createInterface } from "node:readline";
 import { McpServer } from "./server.js";
@@ -15,8 +21,27 @@ export {
   PROTOCOL_VERSION,
   RESOURCE_NOT_FOUND_CODE,
   SERVER_INFO,
+  WORKSPACE_READ_MAX_BYTES,
   verifyApiKey,
 } from "./server.js";
+export {
+  ClientCapabilityError,
+  NO_CLIENT_CAPABILITIES,
+  elicitationSchemaHash,
+  parseClientCapabilities,
+  parseRootsResult,
+  resolveWithinRoots,
+  validateElicitationResult,
+  validateElicitationSchema,
+} from "./client.js";
+export type {
+  ClientCapabilities,
+  ElicitationAction,
+  ElicitationPropertySchema,
+  ElicitationResult,
+  ElicitationSchema,
+  WorkspaceRoot,
+} from "./client.js";
 export {
   DEFAULT_MAX_PAGE_SIZE,
   InvalidCursorError,
@@ -88,11 +113,54 @@ const isMain =
 
 if (isMain) {
   const apiKey = apiKeyFromArgs(process.argv.slice(2));
-  const server = new McpServer(apiKey !== undefined ? { apiKey } : {});
+  const pending = new Map<
+    string,
+    { resolve: (value: unknown) => void; reject: (err: Error) => void }
+  >();
+  let nextServerRequestId = 1;
+  const clientRequest = (method: string, params: unknown): Promise<unknown> =>
+    new Promise((resolve, reject) => {
+      const id = `srv-${nextServerRequestId}`;
+      nextServerRequestId += 1;
+      pending.set(id, { resolve, reject });
+      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  const server = new McpServer({
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    clientRequest,
+  });
   const rl = createInterface({ input: process.stdin, terminal: false });
   rl.on("line", (line) => {
     if (line.trim() === "") return;
-    const response = server.handleLine(line);
-    if (response !== null) process.stdout.write(`${response}\n`);
+    // A response to a server-initiated request: id + result/error, no method.
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if (
+        typeof parsed.id === "string" &&
+        parsed.method === undefined &&
+        ("result" in parsed || "error" in parsed)
+      ) {
+        const waiter = pending.get(parsed.id);
+        if (waiter !== undefined) {
+          pending.delete(parsed.id);
+          if ("error" in parsed) {
+            const error = parsed.error as { message?: unknown } | undefined;
+            waiter.reject(
+              new Error(
+                typeof error?.message === "string" ? error.message : "client request failed",
+              ),
+            );
+          } else {
+            waiter.resolve(parsed.result);
+          }
+          return;
+        }
+      }
+    } catch {
+      // Not JSON: fall through, handleLineAsync reports PARSE_ERROR.
+    }
+    void server.handleLineAsync(line).then((response) => {
+      if (response !== null) process.stdout.write(`${response}\n`);
+    });
   });
 }

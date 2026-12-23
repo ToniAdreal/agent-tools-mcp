@@ -66,7 +66,7 @@ test("tools/list pages through the full set with no duplicates or omissions", ()
   assert.equal(pages, 3);
   assert.deepEqual(
     items.map((t) => t.name),
-    ["task.create", "task.advance", "task.get", "escrow.quote", "settlement.status"],
+    ["task.create", "task.advance", "task.get", "escrow.quote", "workspace.readText", "settlement.status"],
   );
 });
 

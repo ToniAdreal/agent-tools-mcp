@@ -2,12 +2,39 @@
  * Scripted protocol round-trip against an in-memory server instance:
  * initialize -> tools/list (paginated) -> create -> advance to PAID ->
  * settlement -> resources/list/read -> prompts/list/get ->
- * completion/complete.
+ * completion/complete -> elicitation (missing task.create fields) ->
+ * roots-scoped workspace.readText. The demo client declares both
+ * client capabilities and answers the server-initiated requests
+ * in-process.
  * Run with `npm run demo`.
  */
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { McpServer } from "./server.js";
 
-const server = new McpServer({ apiKey: "demo-key" });
+const workspaceDir = mkdtempSync(join(tmpdir(), "agent-tools-mcp-demo-"));
+writeFileSync(join(workspaceDir, "notes.txt"), "ship the elicitation demo\n");
+const server = new McpServer({
+  apiKey: "demo-key",
+  // Demo client: answers the server-initiated elicitation/roots requests.
+  clientRequest: async (method, params) => {
+    console.log(`\n> server -> client ${method}`);
+    console.log(JSON.stringify(params));
+    if (method === "elicitation/create") {
+      const answer = { action: "accept", content: { title: "Elicited in the demo", amountCents: 900 } };
+      console.log(`< client answer ${JSON.stringify(answer)}`);
+      return answer;
+    }
+    if (method === "roots/list") {
+      const answer = { roots: [{ uri: pathToFileURL(workspaceDir).href, name: "demo-workspace" }] };
+      console.log(`< client answer ${JSON.stringify(answer)}`);
+      return answer;
+    }
+    throw new Error(`unexpected client request: ${method}`);
+  },
+});
 
 function send(label: string, message: unknown): Record<string, unknown> {
   const line = typeof message === "string" ? message : JSON.stringify(message);
@@ -22,7 +49,11 @@ send("initialize", {
   jsonrpc: "2.0",
   id: 1,
   method: "initialize",
-  params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "demo", version: "0" } },
+  params: {
+    protocolVersion: "2024-11-05",
+    capabilities: { elicitation: { form: {} }, roots: { listChanged: true } },
+    clientInfo: { name: "demo", version: "0" },
+  },
 });
 send("notifications/initialized", { jsonrpc: "2.0", method: "notifications/initialized" });
 const toolsPage = send("tools/list page 1 (pageSize 2)", {
@@ -134,6 +165,28 @@ send("completion/complete resource template taskId", {
     ref: { type: "ref/resource", uri: "task://{taskId}" },
     argument: { name: "taskId", value: "" },
   },
+});
+
+// Elicitation: task.create with no arguments prompts the user for the
+// missing fields (handleLineAsync), then runs through the normal path.
+const elicitedLine = JSON.stringify({
+  jsonrpc: "2.0",
+  id: 17,
+  method: "tools/call",
+  params: { name: "task.create", apiKey: "demo-key", arguments: {} },
+});
+console.log("\n> task.create with missing fields (elicits title + amountCents)");
+console.log(elicitedLine);
+console.log(`< ${await server.handleLineAsync(elicitedLine)}`);
+
+// Roots: fetch the declared workspace, then read inside it.
+console.log("\n> roots/list (server-initiated)");
+console.log(`< ${JSON.stringify(await server.listRoots())}`);
+send("workspace.readText notes.txt", {
+  jsonrpc: "2.0",
+  id: 18,
+  method: "tools/call",
+  params: { name: "workspace.readText", apiKey: "demo-key", arguments: { path: "notes.txt" } },
 });
 
 console.log("\n> audit log (NDJSON export; key fingerprints only, never the key)");

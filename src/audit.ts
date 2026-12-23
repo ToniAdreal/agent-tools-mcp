@@ -34,9 +34,13 @@ export type ToolCallOutcome = "SUCCESS" | ToolErrorCategory;
  * `completion/complete` reuses the action of the surface it completes
  * for (`PROMPT_GET` for prompt refs, `RESOURCE_READ` for resource
  * refs), labeled `completion:prompt:<name>` /
- * `completion:resource:<uriTemplate>`.
+ * `completion:resource:<uriTemplate>`. Server-initiated client
+ * requests audit as `ELICITATION` (labeled
+ * `elicitation:create:<accept|decline|cancel|error>`, argsHash is the
+ * requested-schema hash — user input is never recorded) and
+ * `ROOTS_LIST` (labeled `roots/list`, argsHash covers the root URIs).
  */
-export type AuditAction = "TOOL_CALL" | "RESOURCE_READ" | "PROMPT_GET";
+export type AuditAction = "TOOL_CALL" | "RESOURCE_READ" | "PROMPT_GET" | "ELICITATION" | "ROOTS_LIST";
 
 export interface ToolErrorMapping {
   /** JSON-RPC error code, or null when delivered as an MCP tool result. */

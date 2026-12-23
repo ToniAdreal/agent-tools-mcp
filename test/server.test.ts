@@ -53,7 +53,7 @@ test("initialize returns protocol version, capabilities and serverInfo", () => {
     prompts: { listChanged: false },
     completions: {},
   });
-  assert.deepEqual(resp.result?.serverInfo, { name: "agent-tools-mcp", version: "0.4.0" });
+  assert.deepEqual(resp.result?.serverInfo, { name: "agent-tools-mcp", version: "0.5.0" });
 });
 
 test("string ids are echoed verbatim", () => {
@@ -71,12 +71,12 @@ test("notifications (no id) are never answered", () => {
   assert.equal(server.handleLine(JSON.stringify({ jsonrpc: "2.0", method: "ping" })), null);
 });
 
-test("tools/list exposes the five tools with input schemas", () => {
+test("tools/list exposes the six tools with input schemas", () => {
   const resp = call(makeServer(), { jsonrpc: "2.0", id: 2, method: "tools/list" });
   const tools = resp.result?.tools as { name: string; inputSchema: { type: string } }[];
   assert.deepEqual(
     tools.map((t) => t.name),
-    ["task.create", "task.advance", "task.get", "escrow.quote", "settlement.status"],
+    ["task.create", "task.advance", "task.get", "escrow.quote", "workspace.readText", "settlement.status"],
   );
   for (const tool of tools) assert.equal(tool.inputSchema.type, "object");
 });
