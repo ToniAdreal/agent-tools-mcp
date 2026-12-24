@@ -75,14 +75,16 @@ test("capability declaration matches the implemented method set", () => {
   const init = call(server, "initialize", {});
   const capabilities = init.result?.capabilities as Record<string, Record<string, unknown>>;
   assert.deepEqual(Object.keys(capabilities).sort(), ["completions", "prompts", "resources", "tools"]);
+  // This harness wires no notification sink, so subscribe is
+  // advertised unavailable and the method fails closed to match.
   assert.equal(capabilities.resources?.subscribe, false);
-  // Every declared surface answers; the undeclared subscribe does not.
+  assert.equal(capabilities.resources?.listChanged, false);
   assert.equal(call(server, "tools/list").error, undefined);
   assert.equal(call(server, "resources/templates/list").error, undefined);
   assert.equal(call(server, "prompts/list").error, undefined);
   const subscribe = call(server, "resources/subscribe", { uri: "task://task-1", apiKey: KEY });
-  assert.equal(subscribe.error?.code, -32601);
-  assert.equal(subscribe.error?.data.code, "METHOD_NOT_FOUND");
+  assert.equal(subscribe.error?.code, -32005);
+  assert.equal(subscribe.error?.data.code, "SUBSCRIPTIONS_UNAVAILABLE");
 });
 
 test("resources/templates/list exposes the three URI templates without auth", () => {

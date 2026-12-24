@@ -47,13 +47,15 @@ test("initialize returns protocol version, capabilities and serverInfo", () => {
   const resp = call(makeServer(), { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
   assert.equal(resp.id, 1);
   assert.equal(resp.result?.protocolVersion, PROTOCOL_VERSION);
+  // No notification sink is wired in this harness, so the advertised
+  // subscribe/listChanged capabilities honestly read false.
   assert.deepEqual(resp.result?.capabilities, {
-    tools: {},
+    tools: { listChanged: false },
     resources: { subscribe: false, listChanged: false },
     prompts: { listChanged: false },
     completions: {},
   });
-  assert.deepEqual(resp.result?.serverInfo, { name: "agent-tools-mcp", version: "0.5.0" });
+  assert.deepEqual(resp.result?.serverInfo, { name: "agent-tools-mcp", version: "0.6.0" });
 });
 
 test("string ids are echoed verbatim", () => {
@@ -171,7 +173,7 @@ test("unknown tool returns UNKNOWN_TOOL", () => {
 });
 
 test("unknown method returns METHOD_NOT_FOUND", () => {
-  const resp = call(makeServer(), { jsonrpc: "2.0", id: 4, method: "resources/subscribe" });
+  const resp = call(makeServer(), { jsonrpc: "2.0", id: 4, method: "resources/frobnicate" });
   assert.equal(resp.error?.code, -32601);
   assert.equal(resp.error?.data.code, "METHOD_NOT_FOUND");
 });

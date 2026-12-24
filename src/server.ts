@@ -4,11 +4,23 @@
  *
  * Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`,
  * `resources/list`, `resources/templates/list`, `resources/read`,
- * `prompts/list`, `prompts/get`, and `completion/complete` — the three
- * MCP primitives (tools, resources, prompts) plus argument completion.
- * `resources/subscribe` is deliberately not implemented and returns
- * METHOD_NOT_FOUND. Messages without an `id` are notifications and are
+ * `resources/subscribe`, `resources/unsubscribe`, `prompts/list`,
+ * `prompts/get`, and `completion/complete` — the three MCP primitives
+ * (tools, resources, prompts) plus argument completion and resource
+ * subscriptions. Messages without an `id` are notifications and are
  * never answered.
+ *
+ * Subscriptions and list-changed announcements (see
+ * `notifications.ts`): a subscribed resource that changes triggers
+ * `notifications/resources/updated` (URI only; the client re-reads
+ * through the guarded path), and registry membership changes — a
+ * created task, an embedder-registered or unregistered tool/prompt —
+ * trigger the matching `notifications/<surface>/list_changed`.
+ * Delivery needs the `clientNotification` sink; without one the
+ * server advertises `subscribe: false, listChanged: false` and
+ * rejects subscribe calls, so the advertised capabilities always
+ * match what the process can do. A throwing sink is counted, never
+ * propagated: the triggering change stands.
  *
  * All four list methods share cursor pagination (see `pagination.ts`):
  * an opaque cursor encodes the next offset plus a fingerprint of the
@@ -32,7 +44,8 @@
  * Discovery lists that carry no engine data (`tools/list`,
  * `resources/templates/list`, `prompts/list`) are open. Everything
  * that returns engine data (`tools/call`, `resources/list`,
- * `resources/read`, `prompts/get`, `completion/complete`) requires a per-call API key
+ * `resources/read`, `resources/subscribe`, `resources/unsubscribe`,
+ * `prompts/get`, `completion/complete`) requires a per-call API key
  * (`params.apiKey`) checked in constant time against the key the
  * server was constructed with; a missing or wrong key returns a
  * JSON-RPC error and nothing executes or is read.
@@ -95,18 +108,24 @@ import {
   RESOURCE_TEMPLATES,
   PromptArgumentError,
   ResourceUriError,
-  findPrompt,
   listResources,
   parseResourceUri,
   promptArgumentCandidates,
   renderPrompt,
   resourceTemplateCandidates,
   validatePromptArguments,
+  type PromptDefinition,
 } from "./surface.js";
 import { DEFAULT_MAX_PAGE_SIZE, InvalidCursorError, paginate } from "./pagination.js";
+import {
+  NotificationHub,
+  type ListChangedSurface,
+  type NotificationSink,
+  type NotificationStats,
+} from "./notifications.js";
 
 export const PROTOCOL_VERSION = "2024-11-05";
-export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.5.0" } as const;
+export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.6.0" } as const;
 
 /** Default ceiling for one `workspace.readText` read (64 KiB). */
 export const WORKSPACE_READ_MAX_BYTES = 65536;
@@ -117,13 +136,30 @@ export const COMPLETION_MAX_VALUES = 100;
 /** JSON-RPC code for a well-formed resource URI whose record does not exist. */
 export const RESOURCE_NOT_FOUND_CODE = -32004;
 
+/** JSON-RPC code when subscribe is called but no notification sink is wired. */
+export const SUBSCRIPTIONS_UNAVAILABLE_CODE = -32005;
+
 type JsonRpcId = string | number | null;
 
-interface ToolDefinition {
+export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
 }
+
+/**
+ * Handler for an embedder-registered tool. Receives the raw arguments
+ * object (the handler owns its validation) and returns the payload
+ * carried in `structuredContent`. Throw an `Error` with a string
+ * `code` property to surface a named tool error.
+ */
+export type CustomToolHandler = (args: Record<string, unknown>) => unknown;
+
+/**
+ * Renderer for an embedder-registered prompt. Receives the validated
+ * string arguments and returns the prompt text.
+ */
+export type CustomPromptRenderer = (args: Record<string, string>) => string;
 
 export const TOOLS: ToolDefinition[] = [
   {
@@ -315,6 +351,14 @@ export interface McpServerOptions {
   clientRequest?: (method: string, params: unknown) => Promise<unknown>;
   /** Timeout for one client request (elicitation/roots). Default 120000. */
   clientRequestTimeoutMs?: number;
+  /**
+   * Transport sink for server-initiated notifications
+   * (`notifications/resources/updated`, list-changed). The stdio
+   * entry point wires this to the same newline channel; in-process
+   * embedders inject their own. Without it, subscriptions are
+   * unavailable and the advertised capabilities say so.
+   */
+  clientNotification?: NotificationSink;
 }
 
 export class McpServer {
@@ -329,6 +373,14 @@ export class McpServer {
   private readonly clientRequestTimeoutMs: number;
   private capabilities: ClientCapabilities = { ...NO_CLIENT_CAPABILITIES };
   private rootsCache: WorkspaceRoot[] | null = null;
+  private readonly notifications: NotificationHub;
+  private readonly tools: ToolDefinition[] = TOOLS.map((t) => ({ ...t }));
+  private readonly prompts: PromptDefinition[] = PROMPTS.map((p) => ({
+    ...p,
+    arguments: p.arguments.map((a) => ({ ...a })),
+  }));
+  private readonly customTools = new Map<string, CustomToolHandler>();
+  private readonly customPrompts = new Map<string, CustomPromptRenderer>();
 
   constructor(options: McpServerOptions = {}) {
     this.engine = options.engine ?? new AgentToolsEngine();
@@ -351,6 +403,7 @@ export class McpServer {
     }
     this.maxCompletionValues = maxCompletionValues;
     this.clientRequest = options.clientRequest;
+    this.notifications = new NotificationHub(options.clientNotification);
     const clientRequestTimeoutMs = options.clientRequestTimeoutMs ?? 120000;
     if (!Number.isInteger(clientRequestTimeoutMs) || clientRequestTimeoutMs < 1) {
       throw new Error(
@@ -365,6 +418,127 @@ export class McpServer {
       options.rateLimit === false
         ? null
         : new TokenBucketRateLimiter({ ...(options.rateLimit ?? {}), now: this.now });
+  }
+
+
+  /** Notification delivery counters (sent / failed / suppressed / subscriptions). */
+  notificationStats(): NotificationStats {
+    return this.notifications.stats();
+  }
+
+  /** Concrete resource URIs the client is subscribed to, sorted. */
+  subscribedResources(): string[] {
+    return this.notifications.subscriptions();
+  }
+
+  /**
+   * Announce a registry membership change to the client. The server
+   * calls this itself for the changes it makes (task creation, tool
+   * and prompt registration); embedders call it when they change a
+   * registry through some other path. Suppressed (and counted)
+   * before `initialize` or without a notification sink.
+   */
+  notifyListChanged(surface: ListChangedSurface): boolean {
+    return this.notifications.notifyListChanged(surface);
+  }
+
+  /**
+   * Register an embedder tool alongside the built-ins. The name must
+   * be new (built-in names cannot be shadowed), and registration
+   * announces `notifications/tools/list_changed`. Calls run through
+   * the same audited, rate-limited path as built-in tools.
+   */
+  registerTool(definition: ToolDefinition, handler: CustomToolHandler): void {
+    if (!isRecord(definition) || typeof definition.name !== "string" || definition.name === "") {
+      throw new Error("tool definition requires a non-empty name");
+    }
+    if (typeof definition.description !== "string" || definition.description === "") {
+      throw new Error(`tool ${definition.name} requires a non-empty description`);
+    }
+    if (!isRecord(definition.inputSchema)) {
+      throw new Error(`tool ${definition.name} requires an inputSchema object`);
+    }
+    if (typeof handler !== "function") {
+      throw new Error(`tool ${definition.name} requires a handler function`);
+    }
+    if (this.tools.some((t) => t.name === definition.name)) {
+      throw new Error(`tool already registered: ${definition.name}`);
+    }
+    this.tools.push({ ...definition });
+    this.customTools.set(definition.name, handler);
+    this.notifications.notifyListChanged("tools");
+  }
+
+  /**
+   * Remove an embedder-registered tool and announce the list change.
+   * Built-in tools cannot be removed. Returns false when no custom
+   * tool has that name.
+   */
+  unregisterTool(name: string): boolean {
+    if (!this.customTools.delete(name)) return false;
+    const index = this.tools.findIndex((t) => t.name === name);
+    if (index >= 0) this.tools.splice(index, 1);
+    this.notifications.notifyListChanged("tools");
+    return true;
+  }
+
+  /**
+   * Register an embedder prompt alongside the built-ins. Arguments
+   * are validated fail-closed exactly like built-in prompt
+   * arguments before the renderer runs. Registration announces
+   * `notifications/prompts/list_changed`.
+   */
+  registerPrompt(definition: PromptDefinition, renderer: CustomPromptRenderer): void {
+    if (!isRecord(definition) || typeof definition.name !== "string" || definition.name === "") {
+      throw new Error("prompt definition requires a non-empty name");
+    }
+    if (typeof definition.description !== "string" || definition.description === "") {
+      throw new Error(`prompt ${definition.name} requires a non-empty description`);
+    }
+    if (!Array.isArray(definition.arguments)) {
+      throw new Error(`prompt ${definition.name} requires an arguments array`);
+    }
+    const seen = new Set<string>();
+    for (const argument of definition.arguments) {
+      if (
+        !isRecord(argument) ||
+        typeof argument.name !== "string" ||
+        argument.name === "" ||
+        typeof argument.description !== "string" ||
+        typeof argument.required !== "boolean"
+      ) {
+        throw new Error(`prompt ${definition.name} has a malformed argument definition`);
+      }
+      if (seen.has(argument.name)) {
+        throw new Error(`prompt ${definition.name} declares argument ${argument.name} twice`);
+      }
+      seen.add(argument.name);
+    }
+    if (typeof renderer !== "function") {
+      throw new Error(`prompt ${definition.name} requires a renderer function`);
+    }
+    if (this.prompts.some((p) => p.name === definition.name)) {
+      throw new Error(`prompt already registered: ${definition.name}`);
+    }
+    this.prompts.push({
+      ...definition,
+      arguments: definition.arguments.map((a) => ({ ...a })),
+    });
+    this.customPrompts.set(definition.name, renderer);
+    this.notifications.notifyListChanged("prompts");
+  }
+
+  /**
+   * Remove an embedder-registered prompt and announce the list
+   * change. Built-in prompts cannot be removed. Returns false when
+   * no custom prompt has that name.
+   */
+  unregisterPrompt(name: string): boolean {
+    if (!this.customPrompts.delete(name)) return false;
+    const index = this.prompts.findIndex((p) => p.name === name);
+    if (index >= 0) this.prompts.splice(index, 1);
+    this.notifications.notifyListChanged("prompts");
+    return true;
   }
 
   /** Audit records for every guarded attempt (tools, resources, prompts), oldest first. */
@@ -408,23 +582,29 @@ export class McpServer {
 
   private dispatch(id: JsonRpcId, method: string, params: unknown): string {
     switch (method) {
-      case "initialize":
+      case "initialize": {
         this.capabilities = parseClientCapabilities(params);
         this.rootsCache = null;
+        // A fresh initialize is a new session: subscriptions from a
+        // previous session are stale and dropped.
+        this.notifications.clearSubscriptions();
+        this.notifications.setClientReady(true);
+        const canNotify = this.notifications.transportWired;
         return result(id, {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: {
-            tools: {},
-            resources: { subscribe: false, listChanged: false },
-            prompts: { listChanged: false },
+            tools: { listChanged: canNotify },
+            resources: { subscribe: canNotify, listChanged: canNotify },
+            prompts: { listChanged: canNotify },
             completions: {},
           },
           serverInfo: SERVER_INFO,
         });
+      }
       case "ping":
         return result(id, {});
       case "tools/list":
-        return this.openList(id, "tools/list", "tools", TOOLS, params);
+        return this.openList(id, "tools/list", "tools", this.tools, params);
       case "tools/call":
         return this.callTool(id, params);
       case "resources/list":
@@ -433,8 +613,12 @@ export class McpServer {
         return this.openList(id, "resources/templates/list", "resourceTemplates", RESOURCE_TEMPLATES, params);
       case "resources/read":
         return this.readResource(id, params);
+      case "resources/subscribe":
+        return this.subscribeResource(id, params, true);
+      case "resources/unsubscribe":
+        return this.subscribeResource(id, params, false);
       case "prompts/list":
-        return this.openList(id, "prompts/list", "prompts", PROMPTS, params);
+        return this.openList(id, "prompts/list", "prompts", this.prompts, params);
       case "prompts/get":
         return this.getPrompt(id, params);
       case "completion/complete":
@@ -537,6 +721,14 @@ export class McpServer {
         durationMs: Math.max(0, this.now() - startedAtMs),
         ...(errorCode !== undefined ? { errorCode } : {}),
       });
+      // The audit ring just changed, so subscribed audit views are
+      // stale. Notification carries the URI only; delivery failure
+      // is counted by the hub and never affects this response.
+      for (const uri of this.notifications.subscriptions()) {
+        if (uri.startsWith("audit://recent")) {
+          this.notifications.notifyResourceUpdated(uri);
+        }
+      }
       return response;
     };
     return { keyFingerprint, finish };
@@ -699,6 +891,100 @@ export class McpServer {
     }
   }
 
+
+  /**
+   * `resources/subscribe` / `resources/unsubscribe`: guarded and
+   * audited like a resource read. The URI must be a concrete
+   * resource that exists right now (a template instance such as
+   * `task://task-1`, or `audit://recent[/<limit>]`); malformed URIs
+   * fail with `INVALID_RESOURCE_URI`, well-formed URIs with no
+   * record with `RESOURCE_NOT_FOUND`. Without a notification sink
+   * both fail closed with `SUBSCRIPTIONS_UNAVAILABLE` — the
+   * advertised capability already said so. Subscribe and
+   * unsubscribe are idempotent.
+   */
+  private subscribeResource(id: JsonRpcId, params: unknown, subscribe: boolean): string {
+    const method = subscribe ? "resources/subscribe" : "resources/unsubscribe";
+    const uri = isRecord(params) && typeof params.uri === "string" ? params.uri : undefined;
+    const { keyFingerprint, finish } = this.beginAudited(
+      params,
+      "RESOURCE_READ",
+      method,
+      uri === undefined ? null : { uri },
+    );
+    if (uri === undefined || uri === "") {
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", `${method} requires params.uri`, {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
+    }
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    if (blocked !== null) return blocked;
+    const record = params as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (key !== "apiKey" && key !== "uri") {
+        return finish(
+          rpcError(id, -32602, "INVALID_PARAMS", `unknown argument: ${key}`, {
+            category: "INVALID_ARGUMENTS",
+          }),
+          "INVALID_ARGUMENTS",
+          "INVALID_PARAMS",
+        );
+      }
+    }
+    if (!this.notifications.transportWired) {
+      return finish(
+        rpcError(
+          id,
+          SUBSCRIPTIONS_UNAVAILABLE_CODE,
+          "SUBSCRIPTIONS_UNAVAILABLE",
+          "no notification transport is wired, so subscriptions cannot be delivered",
+          { category: "TOOL_EXECUTION_FAILED" },
+        ),
+        "TOOL_EXECUTION_FAILED",
+        "SUBSCRIPTIONS_UNAVAILABLE",
+      );
+    }
+    let parsed;
+    try {
+      parsed = parseResourceUri(uri);
+    } catch (err) {
+      if (err instanceof ResourceUriError) {
+        return finish(
+          rpcError(id, -32602, err.code, err.message, { category: "INVALID_ARGUMENTS" }),
+          "INVALID_ARGUMENTS",
+          err.code,
+        );
+      }
+      throw err;
+    }
+    if (parsed.kind !== "audit-recent") {
+      try {
+        this.engine.getTask(parsed.taskId);
+      } catch (err) {
+        if (err instanceof EngineError) {
+          return finish(
+            rpcError(id, RESOURCE_NOT_FOUND_CODE, "RESOURCE_NOT_FOUND", err.message, {
+              category: "TOOL_EXECUTION_FAILED",
+            }),
+            "TOOL_EXECUTION_FAILED",
+            "RESOURCE_NOT_FOUND",
+          );
+        }
+        throw err;
+      }
+    }
+    if (subscribe) {
+      this.notifications.subscribe(uri);
+    } else {
+      this.notifications.unsubscribe(uri);
+    }
+    return finish(result(id, {}), "SUCCESS");
+  }
+
   private getPrompt(id: JsonRpcId, params: unknown): string {
     const name = isRecord(params) && typeof params.name === "string" ? params.name : undefined;
     const { keyFingerprint, finish } = this.beginAudited(
@@ -730,7 +1016,7 @@ export class McpServer {
         );
       }
     }
-    const definition = findPrompt(name);
+    const definition = this.prompts.find((p) => p.name === name);
     if (definition === undefined) {
       return finish(
         rpcError(id, -32002, "UNKNOWN_PROMPT", `unknown prompt: ${name}`, {
@@ -762,6 +1048,38 @@ export class McpServer {
         );
       }
       throw err;
+    }
+    const renderer = this.customPrompts.get(name);
+    if (renderer !== undefined) {
+      let text: unknown;
+      try {
+        text = renderer(args);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "prompt renderer failed";
+        return finish(
+          rpcError(id, -32603, "PROMPT_RENDER_FAILED", message, {
+            category: "TOOL_EXECUTION_FAILED",
+          }),
+          "TOOL_EXECUTION_FAILED",
+          "PROMPT_RENDER_FAILED",
+        );
+      }
+      if (typeof text !== "string") {
+        return finish(
+          rpcError(id, -32603, "PROMPT_RENDER_FAILED", "prompt renderer must return a string", {
+            category: "TOOL_EXECUTION_FAILED",
+          }),
+          "TOOL_EXECUTION_FAILED",
+          "PROMPT_RENDER_FAILED",
+        );
+      }
+      return finish(
+        result(id, {
+          description: definition.description,
+          messages: [{ role: "user", content: { type: "text", text } }],
+        }),
+        "SUCCESS",
+      );
     }
     try {
       const task = this.engine.getTask(args.taskId as string);
@@ -866,7 +1184,8 @@ export class McpServer {
       if (typeof ref.name !== "string" || ref.name === "") {
         return invalid("ref/prompt requires ref.name");
       }
-      if (findPrompt(ref.name) === undefined) {
+      const definition = this.prompts.find((p) => p.name === ref.name);
+      if (definition === undefined) {
         return finish(
           rpcError(id, -32002, "UNKNOWN_PROMPT", `unknown prompt: ${ref.name}`, {
             category: "UNKNOWN_TOOL",
@@ -875,7 +1194,13 @@ export class McpServer {
           "UNKNOWN_PROMPT",
         );
       }
-      candidates = promptArgumentCandidates(ref.name, argument.name, tasks);
+      candidates = this.customPrompts.has(ref.name)
+        ? definition.arguments.some((a) => a.name === argument.name)
+          ? argument.name === "taskId"
+            ? tasks.map((t) => t.id)
+            : []
+          : undefined
+        : promptArgumentCandidates(ref.name, argument.name, tasks);
       if (candidates === undefined) {
         return invalid(`unknown argument for prompt ${ref.name}: ${argument.name}`);
       }
@@ -1181,6 +1506,8 @@ export class McpServer {
             amountCents: reqInt(args, "amountCents"),
             ...(currency !== undefined ? { currency } : {}),
           });
+          // New task + settlement resources joined the registry.
+          this.notifications.notifyListChanged("resources");
           return finish(result(id, toolSuccess(task)), "SUCCESS");
         }
         case "task.advance": {
@@ -1193,6 +1520,8 @@ export class McpServer {
             reqString(args, "id"),
             event as (typeof TASK_EVENTS)[number],
           );
+          this.notifications.notifyResourceUpdated(`task://${task.id}`);
+          this.notifications.notifyResourceUpdated(`settlement://${task.id}`);
           return finish(result(id, toolSuccess(task)), "SUCCESS");
         }
         case "task.get": {
@@ -1257,14 +1586,19 @@ export class McpServer {
             "SUCCESS",
           );
         }
-        default:
-          return finish(
-            rpcError(id, -32002, "UNKNOWN_TOOL", `unknown tool: ${params.name}`, {
-              category: "UNKNOWN_TOOL",
-            }),
-            "UNKNOWN_TOOL",
-            "UNKNOWN_TOOL",
-          );
+        default: {
+          const handler = this.customTools.get(params.name);
+          if (handler === undefined) {
+            return finish(
+              rpcError(id, -32002, "UNKNOWN_TOOL", `unknown tool: ${params.name}`, {
+                category: "UNKNOWN_TOOL",
+              }),
+              "UNKNOWN_TOOL",
+              "UNKNOWN_TOOL",
+            );
+          }
+          return finish(result(id, toolSuccess(handler(args))), "SUCCESS");
+        }
       }
     } catch (err) {
       if (err instanceof ParamError) {
@@ -1276,6 +1610,11 @@ export class McpServer {
       }
       if (err instanceof EngineError || err instanceof ClientCapabilityError) {
         return finish(result(id, toolError(err.code, err.message)), "TOOL_EXECUTION_FAILED", err.code);
+      }
+      const coded = err instanceof Error ? (err as unknown as { code?: unknown }).code : undefined;
+      if (err instanceof Error && typeof coded === "string" && coded !== "") {
+        const code = coded;
+        return finish(result(id, toolError(code, err.message)), "TOOL_EXECUTION_FAILED", code);
       }
       const message = err instanceof Error ? err.message : "internal error";
       return finish(

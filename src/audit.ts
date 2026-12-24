@@ -29,7 +29,8 @@ export type ToolCallOutcome = "SUCCESS" | ToolErrorCategory;
 
 /**
  * Which protocol surface produced an audit record. Tool calls, resource
- * reads (including `resources/list`), and prompt gets share one ring
+ * reads (including `resources/list`, `resources/subscribe`, and
+ * `resources/unsubscribe`), and prompt gets share one ring
  * and one outcome taxonomy; the action says which surface was used.
  * `completion/complete` reuses the action of the surface it completes
  * for (`PROMPT_GET` for prompt refs, `RESOURCE_READ` for resource

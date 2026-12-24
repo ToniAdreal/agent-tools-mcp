@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+- Resource subscriptions (`src/notifications.ts`): `resources/subscribe` / `resources/unsubscribe` for concrete resource URIs, guarded and audited like resource reads, idempotent, fail-closed on malformed (`INVALID_RESOURCE_URI`) and missing (`RESOURCE_NOT_FOUND`) URIs. Subscribed changes push `notifications/resources/updated` (URI only): task advances update the `task://` and `settlement://` views, guarded calls update subscribed `audit://recent` views. Unsubscribed resources never push.
+- List-changed notifications: task creation sends `notifications/resources/list_changed`; new embedder registration (`registerTool` / `registerPrompt`, custom-only `unregisterTool` / `unregisterPrompt`, built-ins cannot be shadowed or removed) sends the matching tools/prompts list-changed and runs through the same audited, rate-limited paths. List-changed is suppressed (and counted) before `initialize`.
+- Honest capability advertisement: `subscribe`/`listChanged` read `true` exactly when a `clientNotification` sink is wired (stdio wires one); without a sink subscribe fails closed with `SUBSCRIPTIONS_UNAVAILABLE` (-32005). A throwing sink is counted in `notificationStats()` and never blocks the triggering change. Subscriptions clear on a fresh `initialize`. Demo subscribes, advances, and unsubscribes. Test suite grows 85 → 99, including a mutation check that removing the subscription filter turns the unsubscribed-update test red.
+
 ## 0.5.0
 
 - Client-capability negotiation (`src/client.ts`): `initialize` capabilities gate the two server-initiated requests, fail-closed when undeclared. `elicitation/create` form mode with a validated flat-primitive requested-schema subset (string enum/length/pattern, numeric bounds, boolean, required), accept content re-validated against the sent schema, decline/cancel carrying no content, named timeout (`ELICITATION_TIMEOUT`). `handleLineAsync` elicits missing `task.create` fields after auth verification; decline/cancel never executes the tool.

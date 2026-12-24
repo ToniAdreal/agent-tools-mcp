@@ -7,9 +7,12 @@
  *
  * The channel is bidirectional: server-initiated requests
  * (`elicitation/create`, `roots/list`) go out on stdout with
- * `srv-<n>` ids, and incoming lines that are responses to them
- * (an `id` plus `result`/`error`, no `method`) resolve the pending
- * request instead of being dispatched as calls.
+ * `srv-<n>` ids, server-initiated notifications
+ * (`notifications/resources/updated`, list-changed) go out as
+ * method lines without an `id`, and incoming lines that are
+ * responses to server requests (an `id` plus `result`/`error`, no
+ * `method`) resolve the pending request instead of being
+ * dispatched as calls.
  */
 import { createInterface } from "node:readline";
 import { McpServer } from "./server.js";
@@ -21,9 +24,19 @@ export {
   PROTOCOL_VERSION,
   RESOURCE_NOT_FOUND_CODE,
   SERVER_INFO,
+  SUBSCRIPTIONS_UNAVAILABLE_CODE,
   WORKSPACE_READ_MAX_BYTES,
   verifyApiKey,
 } from "./server.js";
+export type { CustomPromptRenderer, CustomToolHandler, ToolDefinition } from "./server.js";
+export { NotificationHub } from "./notifications.js";
+export type {
+  ListChangedSurface,
+  NotificationSink,
+  NotificationStats,
+  ServerNotification,
+  ServerNotificationMethod,
+} from "./notifications.js";
 export {
   ClientCapabilityError,
   NO_CLIENT_CAPABILITIES,
@@ -128,6 +141,11 @@ if (isMain) {
   const server = new McpServer({
     ...(apiKey !== undefined ? { apiKey } : {}),
     clientRequest,
+    clientNotification: (notification) => {
+      process.stdout.write(
+        `${JSON.stringify({ jsonrpc: "2.0", method: notification.method, params: notification.params })}\n`,
+      );
+    },
   });
   const rl = createInterface({ input: process.stdin, terminal: false });
   rl.on("line", (line) => {

@@ -1,11 +1,13 @@
 /**
  * Scripted protocol round-trip against an in-memory server instance:
- * initialize -> tools/list (paginated) -> create -> advance to PAID ->
- * settlement -> resources/list/read -> prompts/list/get ->
- * completion/complete -> elicitation (missing task.create fields) ->
- * roots-scoped workspace.readText. The demo client declares both
- * client capabilities and answers the server-initiated requests
- * in-process.
+ * initialize -> tools/list (paginated) -> create (resources
+ * list_changed) -> subscribe -> advance to PAID (resources/updated
+ * per transition) -> unsubscribe -> settlement ->
+ * resources/list/read -> prompts/list/get -> completion/complete ->
+ * elicitation (missing task.create fields) -> roots-scoped
+ * workspace.readText. The demo client declares both client
+ * capabilities, answers the server-initiated requests in-process,
+ * and prints the server-initiated notifications as they arrive.
  * Run with `npm run demo`.
  */
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -18,6 +20,11 @@ const workspaceDir = mkdtempSync(join(tmpdir(), "agent-tools-mcp-demo-"));
 writeFileSync(join(workspaceDir, "notes.txt"), "ship the elicitation demo\n");
 const server = new McpServer({
   apiKey: "demo-key",
+  // Demo client: prints server-initiated notifications as they arrive.
+  clientNotification: (notification) => {
+    console.log(`\n> server -> client notification ${notification.method}`);
+    console.log(JSON.stringify(notification.params));
+  },
   // Demo client: answers the server-initiated elicitation/roots requests.
   clientRequest: async (method, params) => {
     console.log(`\n> server -> client ${method}`);
@@ -79,6 +86,12 @@ const created = send("task.create", {
   },
 });
 const task = (created.result as { structuredContent: { id: string } }).structuredContent;
+send("resources/subscribe task", {
+  jsonrpc: "2.0",
+  id: 19,
+  method: "resources/subscribe",
+  params: { uri: `task://${task.id}`, apiKey: "demo-key" },
+});
 for (const event of ["publish", "start", "submit", "approve", "pay"]) {
   send(`task.advance ${event}`, {
     jsonrpc: "2.0",
@@ -87,6 +100,12 @@ for (const event of ["publish", "start", "submit", "approve", "pay"]) {
     params: { name: "task.advance", apiKey: "demo-key", arguments: { id: task.id, event } },
   });
 }
+send("resources/unsubscribe task", {
+  jsonrpc: "2.0",
+  id: 20,
+  method: "resources/unsubscribe",
+  params: { uri: `task://${task.id}`, apiKey: "demo-key" },
+});
 send("escrow.quote", {
   jsonrpc: "2.0",
   id: 5,
