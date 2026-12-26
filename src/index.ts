@@ -9,7 +9,7 @@
  * (`elicitation/create`, `roots/list`, `sampling/createMessage`)
  * go out on stdout with
  * `srv-<n>` ids, server-initiated notifications
- * (`notifications/resources/updated`, list-changed) go out as
+ * (`notifications/resources/updated`, list-changed, progress) go out as
  * method lines without an `id`, and incoming lines that are
  * responses to server requests (an `id` plus `result`/`error`, no
  * `method`) resolve the pending request instead of being
@@ -29,7 +29,26 @@ export {
   WORKSPACE_READ_MAX_BYTES,
   verifyApiKey,
 } from "./server.js";
-export type { CustomPromptRenderer, CustomToolHandler, ToolDefinition } from "./server.js";
+export type {
+  CustomPromptRenderer,
+  CustomToolHandler,
+  ToolCallContext,
+  ToolDefinition,
+} from "./server.js";
+export {
+  CANCELLATION_REASON_MAX_LENGTH,
+  PROGRESS_MESSAGE_MAX_LENGTH,
+  ProgressValidationError,
+  RequestTracker,
+  parseCancelledParams,
+  parseProgressToken,
+  validateProgressUpdate,
+} from "./progress.js";
+export type {
+  CancellationStats,
+  ProgressToken,
+  ProgressUpdate,
+} from "./progress.js";
 export { NotificationHub } from "./notifications.js";
 export type {
   ListChangedSurface,

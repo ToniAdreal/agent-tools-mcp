@@ -40,6 +40,17 @@
  * recording user input, root paths, prompts, or completions (hashes
  * only).
  *
+ * Progress and cancellation (see `progress.ts`): a client that
+ * sends `params._meta.progressToken` on `tools/call` receives
+ * `notifications/progress` for that token — built-in tools report
+ * executing/completed stages, embedder handlers report their own
+ * through the call context, and values increase monotonically per
+ * token or are suppressed. A `notifications/cancelled` for an
+ * in-flight request (in practice one waiting on the elicitation
+ * round-trip) stops it before execution and suppresses its
+ * response, as the MCP specification requires; cancelling an
+ * unknown or completed id is ignored and counted.
+ *
  * `completion/complete` prefix-completes prompt arguments and resource
  * template variables from declared candidate sets and existing
  * resource URI segments, capped with a `hasMore` flag.
@@ -126,6 +137,14 @@ import {
 } from "./surface.js";
 import { DEFAULT_MAX_PAGE_SIZE, InvalidCursorError, paginate } from "./pagination.js";
 import {
+  RequestTracker,
+  parseCancelledParams,
+  parseProgressToken,
+  type CancellationStats,
+  type ProgressToken,
+  type ProgressUpdate,
+} from "./progress.js";
+import {
   NotificationHub,
   type ListChangedSurface,
   type NotificationSink,
@@ -156,12 +175,37 @@ export interface ToolDefinition {
 }
 
 /**
- * Handler for an embedder-registered tool. Receives the raw arguments
- * object (the handler owns its validation) and returns the payload
- * carried in `structuredContent`. Throw an `Error` with a string
- * `code` property to surface a named tool error.
+ * Context handed to an embedder tool handler for one call: report
+ * progress against the client's token (a no-op returning false
+ * when the client sent none) and poll whether the client has
+ * cancelled this request between steps.
  */
-export type CustomToolHandler = (args: Record<string, unknown>) => unknown;
+export interface ToolCallContext {
+  /** JSON-RPC id of the `tools/call` request. */
+  requestId: JsonRpcId;
+  /** The client's progress token, when it sent one. */
+  progressToken?: ProgressToken;
+  /**
+   * Send `notifications/progress` for this call. Returns false
+   * when there is no token, no notification sink, or the update
+   * does not increase past the last value for the token. Throws
+   * `ProgressValidationError` for a malformed update.
+   */
+  reportProgress: (update: ProgressUpdate) => boolean;
+  /** True once the client has cancelled this request. */
+  isCancelled: () => boolean;
+}
+
+/**
+ * Handler for an embedder-registered tool. Receives the raw arguments
+ * object (the handler owns its validation) plus the call context,
+ * and returns the payload carried in `structuredContent`. Throw an
+ * `Error` with a string `code` property to surface a named tool error.
+ */
+export type CustomToolHandler = (
+  args: Record<string, unknown>,
+  context: ToolCallContext,
+) => unknown;
 
 /**
  * Renderer for an embedder-registered prompt. Receives the validated
@@ -382,6 +426,7 @@ export class McpServer {
   private capabilities: ClientCapabilities = { ...NO_CLIENT_CAPABILITIES };
   private rootsCache: WorkspaceRoot[] | null = null;
   private readonly notifications: NotificationHub;
+  private readonly requestTracker = new RequestTracker();
   private readonly tools: ToolDefinition[] = TOOLS.map((t) => ({ ...t }));
   private readonly prompts: PromptDefinition[] = PROMPTS.map((p) => ({
     ...p,
@@ -432,6 +477,21 @@ export class McpServer {
   /** Notification delivery counters (sent / failed / suppressed / subscriptions). */
   notificationStats(): NotificationStats {
     return this.notifications.stats();
+  }
+
+  /** Cancellation counters (in-flight / cancelled / ignored). */
+  cancellationStats(): CancellationStats {
+    return this.requestTracker.stats();
+  }
+
+  /**
+   * Report progress for a client token outside a tool call (for
+   * embedders driving their own long-running work). Same rules as
+   * the tool-call context: monotonic per token, suppressed and
+   * counted when it does not increase or no sink is wired.
+   */
+  reportProgress(token: ProgressToken, update: ProgressUpdate): boolean {
+    return this.notifications.notifyProgress(token, update);
   }
 
   /** Concrete resource URIs the client is subscribed to, sorted. */
@@ -574,17 +634,31 @@ export class McpServer {
     const id: JsonRpcId =
       typeof parsed.id === "string" || typeof parsed.id === "number" ? parsed.id : null;
     if (!hasId) {
-      // The one notification with state: the client's roots changed,
-      // so the cached scope is stale until the next roots/list.
+      // Notifications with state: the client's roots changed (the
+      // cached scope is stale until the next roots/list), or the
+      // client cancelled an in-flight request.
       if (parsed.method === "notifications/roots/list_changed") this.rootsCache = null;
+      if (parsed.method === "notifications/cancelled") {
+        const cancelled = parseCancelledParams(parsed.params);
+        if ("error" in cancelled) {
+          // A malformed cancellation cancels nothing; count it as
+          // ignored through a sentinel id that is never in flight.
+          this.requestTracker.cancel("\u0000malformed-cancelled-notification");
+        } else {
+          this.requestTracker.cancel(cancelled.requestId, cancelled.reason);
+        }
+      }
       return null; // notification: never answered
     }
+    const tracked = id !== null && this.requestTracker.begin(id);
     try {
       return this.dispatch(id, parsed.method, parsed.params);
     } catch (err) {
       // Last-resort guard: a handler bug must surface as an error, not a crash.
       const message = err instanceof Error ? err.message : "internal error";
       return rpcError(id, -32603, "INTERNAL_ERROR", message);
+    } finally {
+      if (tracked && id !== null) this.requestTracker.end(id);
     }
   }
 
@@ -649,7 +723,7 @@ export class McpServer {
     if (params === undefined) return {};
     if (!isRecord(params)) return { error: "list params must be an object" };
     for (const key of Object.keys(params)) {
-      if (key !== "cursor" && key !== "pageSize" && key !== "apiKey") {
+      if (key !== "cursor" && key !== "pageSize" && key !== "apiKey" && key !== "_meta") {
         return { error: `unknown argument: ${key}` };
       }
     }
@@ -845,7 +919,7 @@ export class McpServer {
     if (blocked !== null) return blocked;
     const record = params as Record<string, unknown>;
     for (const key of Object.keys(record)) {
-      if (key !== "apiKey" && key !== "uri") {
+      if (key !== "apiKey" && key !== "uri" && key !== "_meta") {
         return finish(
           rpcError(id, -32602, "INVALID_PARAMS", `unknown argument: ${key}`, {
             category: "INVALID_ARGUMENTS",
@@ -933,7 +1007,7 @@ export class McpServer {
     if (blocked !== null) return blocked;
     const record = params as Record<string, unknown>;
     for (const key of Object.keys(record)) {
-      if (key !== "apiKey" && key !== "uri") {
+      if (key !== "apiKey" && key !== "uri" && key !== "_meta") {
         return finish(
           rpcError(id, -32602, "INVALID_PARAMS", `unknown argument: ${key}`, {
             category: "INVALID_ARGUMENTS",
@@ -1014,7 +1088,7 @@ export class McpServer {
     if (blocked !== null) return blocked;
     const record = params as Record<string, unknown>;
     for (const key of Object.keys(record)) {
-      if (key !== "name" && key !== "apiKey" && key !== "arguments") {
+      if (key !== "name" && key !== "apiKey" && key !== "arguments" && key !== "_meta") {
         return finish(
           rpcError(id, -32602, "INVALID_PARAMS", `unknown argument: ${key}`, {
             category: "INVALID_ARGUMENTS",
@@ -1154,7 +1228,7 @@ export class McpServer {
     const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
     if (blocked !== null) return blocked;
     for (const key of Object.keys(record)) {
-      if (key !== "ref" && key !== "argument" && key !== "context" && key !== "apiKey") {
+      if (key !== "ref" && key !== "argument" && key !== "context" && key !== "apiKey" && key !== "_meta") {
         return invalid(`unknown argument: ${key}`);
       }
     }
@@ -1457,6 +1531,14 @@ export class McpServer {
    * elicited values merge into the arguments and the call then runs
    * through the normal audited, rate-limited path. Decline/cancel
    * returns a tool error and the tool never executes.
+   *
+   * The request is registered as in flight for the whole call, so
+   * a `notifications/cancelled` that arrives while the elicitation
+   * round-trip is outstanding marks it cancelled: the tool then
+   * does not execute and no response is sent for the request, as
+   * the MCP specification requires. The cancelled attempt is still
+   * audited (`REQUEST_CANCELLED`); the client's reason is not
+   * stored.
    */
   async handleLineAsync(line: string): Promise<string | null> {
     let parsed: unknown;
@@ -1465,6 +1547,28 @@ export class McpServer {
     } catch {
       return this.handleLine(line);
     }
+    if (
+      !isRecord(parsed) ||
+      (typeof parsed.id !== "string" && typeof parsed.id !== "number")
+    ) {
+      // Notifications (including notifications/cancelled) and
+      // malformed lines take the synchronous path.
+      return this.handleLine(line);
+    }
+    const id = parsed.id;
+    const tracked = this.requestTracker.begin(id);
+    try {
+      const response = await this.handleLineAsyncInner(line, parsed);
+      return this.requestTracker.isCancelled(id) ? null : response;
+    } finally {
+      if (tracked) this.requestTracker.end(id);
+    }
+  }
+
+  private async handleLineAsyncInner(
+    line: string,
+    parsed: Record<string, unknown>,
+  ): Promise<string | null> {
     if (
       !isRecord(parsed) ||
       parsed.method !== "tools/call" ||
@@ -1479,6 +1583,8 @@ export class McpServer {
     const args = isRecord(parsed.params.arguments) ? parsed.params.arguments : {};
     const missing = (["title", "amountCents"] as const).filter((f) => args[f] === undefined);
     if (missing.length === 0) return this.handleLine(line);
+    const progress = parseProgressToken(parsed.params);
+    if ("error" in progress) return this.handleLine(line); // audited INVALID_PARAMS there
     const properties: ElicitationSchema["properties"] = {};
     if (missing.includes("title")) {
       properties.title = { type: "string", title: "Task title", minLength: 1, maxLength: 200 };
@@ -1492,6 +1598,13 @@ export class McpServer {
     }
     const id: JsonRpcId =
       typeof parsed.id === "string" || typeof parsed.id === "number" ? parsed.id : null;
+    if (progress.token !== undefined) {
+      this.notifications.notifyProgress(progress.token, {
+        progress: 0,
+        total: 2,
+        message: "waiting for user input",
+      });
+    }
     let elicited: ElicitationResult;
     try {
       elicited = await this.elicit(
@@ -1501,16 +1614,27 @@ export class McpServer {
     } catch (err) {
       const code = err instanceof ClientCapabilityError ? err.code : "ELICITATION_FAILED";
       const message = err instanceof Error ? err.message : "elicitation failed";
+      if (progress.token !== undefined) this.notifications.finishProgress(progress.token);
       return result(id, toolError(code, message));
     }
     if (elicited.action !== "accept") {
       const code = elicited.action === "decline" ? "ELICITATION_DECLINED" : "ELICITATION_CANCELLED";
       const { finish } = this.beginAudited(parsed.params, "TOOL_CALL", "task.create", args);
+      if (progress.token !== undefined) this.notifications.finishProgress(progress.token);
       return finish(
         result(id, toolError(code, `user ${elicited.action}d the elicitation; task.create did not run`)),
         "TOOL_EXECUTION_FAILED",
         code,
       );
+    }
+    if (id !== null && this.requestTracker.isCancelled(id)) {
+      // Cancelled while waiting: the tool never executes and no
+      // response is sent. The attempt is audited; the client's
+      // cancellation reason is not stored.
+      const { finish } = this.beginAudited(parsed.params, "TOOL_CALL", "task.create", args);
+      finish("", "TOOL_EXECUTION_FAILED", "REQUEST_CANCELLED");
+      if (progress.token !== undefined) this.notifications.finishProgress(progress.token);
+      return null;
     }
     const merged = {
       ...parsed,
@@ -1553,6 +1677,43 @@ export class McpServer {
         "INVALID_PARAMS",
       );
     }
+    const progress = parseProgressToken(params);
+    if ("error" in progress) {
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", progress.error, {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
+    }
+    const progressToken = progress.token;
+    const isBuiltIn = TOOLS.some((tool) => tool.name === params.name);
+    // Built-in tools report executing/completed stages on a 0..2
+    // scale (0 is the elicitation wait in handleLineAsync, when it
+    // happens). Custom handlers own their scale through the call
+    // context, so the server sends no stages for them.
+    const finishWithProgress = (
+      response: string,
+      outcome: ToolCallOutcome,
+      errorCode?: string,
+    ): string => {
+      if (progressToken !== undefined && isBuiltIn && outcome === "SUCCESS") {
+        this.notifications.notifyProgress(progressToken, {
+          progress: 2,
+          total: 2,
+          message: `completed ${params.name}`,
+        });
+      }
+      return finish(response, outcome, errorCode);
+    };
+    if (progressToken !== undefined && isBuiltIn) {
+      this.notifications.notifyProgress(progressToken, {
+        progress: 1,
+        total: 2,
+        message: `executing ${params.name}`,
+      });
+    }
     try {
       switch (params.name) {
         case "task.create": {
@@ -1565,7 +1726,7 @@ export class McpServer {
           });
           // New task + settlement resources joined the registry.
           this.notifications.notifyListChanged("resources");
-          return finish(result(id, toolSuccess(task)), "SUCCESS");
+          return finishWithProgress(result(id, toolSuccess(task)), "SUCCESS");
         }
         case "task.advance": {
           checkKeys(args, ["id", "event"]);
@@ -1579,11 +1740,11 @@ export class McpServer {
           );
           this.notifications.notifyResourceUpdated(`task://${task.id}`);
           this.notifications.notifyResourceUpdated(`settlement://${task.id}`);
-          return finish(result(id, toolSuccess(task)), "SUCCESS");
+          return finishWithProgress(result(id, toolSuccess(task)), "SUCCESS");
         }
         case "task.get": {
           checkKeys(args, ["id"]);
-          return finish(result(id, toolSuccess(this.engine.getTask(reqString(args, "id")))), "SUCCESS");
+          return finishWithProgress(result(id, toolSuccess(this.engine.getTask(reqString(args, "id")))), "SUCCESS");
         }
         case "escrow.quote": {
           checkKeys(args, ["amountCents", "feeBps", "currency"]);
@@ -1594,7 +1755,7 @@ export class McpServer {
             ...(feeBps !== undefined ? { feeBps } : {}),
             ...(currency !== undefined ? { currency } : {}),
           });
-          return finish(result(id, toolSuccess(quote)), "SUCCESS");
+          return finishWithProgress(result(id, toolSuccess(quote)), "SUCCESS");
         }
         case "workspace.readText": {
           checkKeys(args, ["path", "maxBytes"]);
@@ -1631,14 +1792,14 @@ export class McpServer {
             );
           }
           const text = readFileSync(real, "utf8");
-          return finish(
+          return finishWithProgress(
             result(id, toolSuccess({ path: real, bytes: stat.size, text })),
             "SUCCESS",
           );
         }
         case "settlement.status": {
           checkKeys(args, ["taskId"]);
-          return finish(
+          return finishWithProgress(
             result(id, toolSuccess(this.engine.settlementStatus(reqString(args, "taskId")))),
             "SUCCESS",
           );
@@ -1646,7 +1807,7 @@ export class McpServer {
         default: {
           const handler = this.customTools.get(params.name);
           if (handler === undefined) {
-            return finish(
+            return finishWithProgress(
               rpcError(id, -32002, "UNKNOWN_TOOL", `unknown tool: ${params.name}`, {
                 category: "UNKNOWN_TOOL",
               }),
@@ -1654,31 +1815,42 @@ export class McpServer {
               "UNKNOWN_TOOL",
             );
           }
-          return finish(result(id, toolSuccess(handler(args))), "SUCCESS");
+          const context: ToolCallContext = {
+            requestId: id,
+            ...(progressToken !== undefined ? { progressToken } : {}),
+            reportProgress: (update) =>
+              progressToken === undefined
+                ? false
+                : this.notifications.notifyProgress(progressToken, update),
+            isCancelled: () => id !== null && this.requestTracker.isCancelled(id),
+          };
+          return finishWithProgress(result(id, toolSuccess(handler(args, context))), "SUCCESS");
         }
       }
     } catch (err) {
       if (err instanceof ParamError) {
-        return finish(
+        return finishWithProgress(
           rpcError(id, -32602, "INVALID_PARAMS", err.message, { category: "INVALID_ARGUMENTS" }),
           "INVALID_ARGUMENTS",
           "INVALID_PARAMS",
         );
       }
       if (err instanceof EngineError || err instanceof ClientCapabilityError) {
-        return finish(result(id, toolError(err.code, err.message)), "TOOL_EXECUTION_FAILED", err.code);
+        return finishWithProgress(result(id, toolError(err.code, err.message)), "TOOL_EXECUTION_FAILED", err.code);
       }
       const coded = err instanceof Error ? (err as unknown as { code?: unknown }).code : undefined;
       if (err instanceof Error && typeof coded === "string" && coded !== "") {
         const code = coded;
-        return finish(result(id, toolError(code, err.message)), "TOOL_EXECUTION_FAILED", code);
+        return finishWithProgress(result(id, toolError(code, err.message)), "TOOL_EXECUTION_FAILED", code);
       }
       const message = err instanceof Error ? err.message : "internal error";
-      return finish(
+      return finishWithProgress(
         rpcError(id, -32603, "INTERNAL_ERROR", message, { category: "TOOL_EXECUTION_FAILED" }),
         "TOOL_EXECUTION_FAILED",
         "INTERNAL_ERROR",
       );
+    } finally {
+      if (progressToken !== undefined) this.notifications.finishProgress(progressToken);
     }
   }
 }

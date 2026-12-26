@@ -5,7 +5,9 @@
  * per transition) -> unsubscribe -> settlement ->
  * resources/list/read -> prompts/list/get -> completion/complete ->
  * elicitation (missing task.create fields) -> roots-scoped
- * workspace.readText -> sampling/createMessage. The demo client
+ * workspace.readText -> sampling/createMessage -> progress token
+ * on a tool call -> a cancellation for an unknown id (ignored,
+ * counted). The demo client
  * declares all three client
  * capabilities, answers the server-initiated requests in-process,
  * and prints the server-initiated notifications as they arrive.
@@ -232,6 +234,30 @@ console.log(
     }),
   )}`,
 );
+
+// Progress: a progressToken in params._meta opts this call into
+// notifications/progress (executing -> completed, monotonic).
+send("escrow.quote with progressToken", {
+  jsonrpc: "2.0",
+  id: 19,
+  method: "tools/call",
+  params: {
+    name: "escrow.quote",
+    apiKey: "demo-key",
+    arguments: { amountCents: 10000 },
+    _meta: { progressToken: "demo-quote-1" },
+  },
+});
+
+// Cancellation: cancelling an id that is not in flight is ignored
+// and counted; cancelling an in-flight elicitation wait stops the
+// tool before execution and suppresses its response.
+send("notifications/cancelled (unknown id)", {
+  jsonrpc: "2.0",
+  method: "notifications/cancelled",
+  params: { requestId: 999, reason: "demo" },
+});
+console.log(`\n> cancellation stats ${JSON.stringify(server.cancellationStats())}`);
 
 console.log("\n> audit log (NDJSON export; key fingerprints only, never the key)");
 process.stdout.write(server.exportAuditNdjson());

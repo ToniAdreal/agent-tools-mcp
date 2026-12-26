@@ -30,10 +30,24 @@
  *
  * Subscriptions are in-process state: they die with the process and
  * are cleared by a fresh `initialize`, which starts a new session.
+ *
+ * Progress notifications (`notifications/progress`, see
+ * `progress.ts`) ride the same sink. The hub enforces the MCP
+ * monotonicity rule per progress token: an update whose `progress`
+ * does not exceed the last value sent for that token is suppressed
+ * and counted, never put on the wire. `finishProgress` forgets a
+ * token when its request ends, so a later request may reuse it.
  */
+
+import {
+  validateProgressUpdate,
+  type ProgressToken,
+  type ProgressUpdate,
+} from "./progress.js";
 
 /** Notification methods this server can send. */
 export type ServerNotificationMethod =
+  | "notifications/progress"
   | "notifications/resources/updated"
   | "notifications/resources/list_changed"
   | "notifications/tools/list_changed"
@@ -74,6 +88,8 @@ export interface NotificationStats {
    * unsubscribed URI, or a list change before `initialize`.
    */
   suppressed: number;
+  /** Progress notifications handed to the sink without it throwing. */
+  progress: number;
 }
 
 export class NotificationHub {
@@ -83,6 +99,8 @@ export class NotificationHub {
   private sent = 0;
   private failed = 0;
   private suppressed = 0;
+  private progressSent = 0;
+  private readonly lastProgress = new Map<string, number>();
 
   constructor(sink?: NotificationSink) {
     this.sink = sink;
@@ -150,12 +168,46 @@ export class NotificationHub {
     return this.deliver({ method: LIST_CHANGED_METHOD[surface], params: {} });
   }
 
+  /**
+   * Report progress for one client-supplied token. The update is
+   * validated first (a malformed update throws
+   * `ProgressValidationError` — embedder misuse should be loud);
+   * a well-formed update that does not increase past the last
+   * value for this token is suppressed and counted instead of
+   * breaking the monotonicity rule on the wire. Returns true when
+   * the sink accepted the notification.
+   */
+  notifyProgress(token: ProgressToken, update: ProgressUpdate): boolean {
+    const validated = validateProgressUpdate(update);
+    const key = `${typeof token}:${String(token)}`;
+    const last = this.lastProgress.get(key);
+    if (last !== undefined && validated.progress <= last) {
+      this.suppressed += 1;
+      return false;
+    }
+    // Record before delivery: the sequence is enforced even when
+    // the sink throws, so a retry cannot go backwards.
+    this.lastProgress.set(key, validated.progress);
+    const delivered = this.deliver({
+      method: "notifications/progress",
+      params: { progressToken: token, ...validated },
+    });
+    if (delivered) this.progressSent += 1;
+    return delivered;
+  }
+
+  /** Forget a token's progress sequence once its request has ended. */
+  finishProgress(token: ProgressToken): void {
+    this.lastProgress.delete(`${typeof token}:${String(token)}`);
+  }
+
   stats(): NotificationStats {
     return {
       subscriptions: this.subscribedUris.size,
       sent: this.sent,
       failed: this.failed,
       suppressed: this.suppressed,
+      progress: this.progressSent,
     };
   }
 

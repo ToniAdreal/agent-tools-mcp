@@ -386,7 +386,7 @@ test("hub suppresses unsubscribed updates and pre-initialize list changes", () =
   assert.equal(hub.notifyResourceUpdated("task://task-1"), false);
   assert.equal(hub.notifyListChanged("tools"), false);
   assert.deepEqual(received, []);
-  assert.deepEqual(hub.stats(), { subscriptions: 0, sent: 0, failed: 0, suppressed: 2 });
+  assert.deepEqual(hub.stats(), { subscriptions: 0, sent: 0, failed: 0, suppressed: 2, progress: 0 });
 
   hub.setClientReady(true);
   hub.subscribe("task://task-1");
@@ -396,5 +396,5 @@ test("hub suppresses unsubscribed updates and pre-initialize list changes", () =
     "notifications/resources/updated",
     "notifications/prompts/list_changed",
   ]);
-  assert.deepEqual(hub.stats(), { subscriptions: 1, sent: 2, failed: 0, suppressed: 2 });
+  assert.deepEqual(hub.stats(), { subscriptions: 1, sent: 2, failed: 0, suppressed: 2, progress: 0 });
 });
