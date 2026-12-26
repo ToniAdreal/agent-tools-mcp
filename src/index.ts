@@ -6,7 +6,8 @@
  * initialize/tools/list, but every tools/call is rejected.
  *
  * The channel is bidirectional: server-initiated requests
- * (`elicitation/create`, `roots/list`) go out on stdout with
+ * (`elicitation/create`, `roots/list`, `sampling/createMessage`)
+ * go out on stdout with
  * `srv-<n>` ids, server-initiated notifications
  * (`notifications/resources/updated`, list-changed) go out as
  * method lines without an `id`, and incoming lines that are
@@ -44,6 +45,12 @@ export {
   parseClientCapabilities,
   parseRootsResult,
   resolveWithinRoots,
+  samplingRequestHash,
+  SAMPLING_MAX_MESSAGES,
+  SAMPLING_MAX_TEXT_CHARS,
+  SAMPLING_MAX_TOKENS,
+  validateSamplingRequest,
+  validateSamplingResult,
   validateElicitationResult,
   validateElicitationSchema,
 } from "./client.js";
@@ -53,6 +60,11 @@ export type {
   ElicitationPropertySchema,
   ElicitationResult,
   ElicitationSchema,
+  ModelPreferences,
+  SamplingMessage,
+  SamplingRequest,
+  SamplingResult,
+  SamplingTextContent,
   WorkspaceRoot,
 } from "./client.js";
 export {

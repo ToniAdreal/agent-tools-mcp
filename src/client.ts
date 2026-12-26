@@ -1,8 +1,10 @@
 /**
- * Client-capability negotiation for the two MCP client features this
- * server initiates: elicitation (`elicitation/create`, asking the user
- * for structured input mid-tool-call) and roots (`roots/list`, the
- * workspace directories file tools are scoped to).
+ * Client-capability negotiation for the three MCP client features
+ * this server initiates: elicitation (`elicitation/create`, asking
+ * the user for structured input mid-tool-call), roots (`roots/list`,
+ * the workspace directories file tools are scoped to), and sampling
+ * (`sampling/createMessage`, asking the client's model to generate a
+ * message).
  *
  * Everything here is fail-closed: a capability the client did not
  * declare in `initialize` is treated as absent, an elicitation
@@ -43,6 +45,8 @@ export interface ClientCapabilities {
   roots: boolean;
   /** Client declared `roots.listChanged`. */
   rootsListChanged: boolean;
+  /** Client declared `sampling`. */
+  sampling: boolean;
 }
 
 export const NO_CLIENT_CAPABILITIES: ClientCapabilities = {
@@ -50,6 +54,7 @@ export const NO_CLIENT_CAPABILITIES: ClientCapabilities = {
   elicitationUrl: false,
   roots: false,
   rootsListChanged: false,
+  sampling: false,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -76,6 +81,7 @@ export function parseClientCapabilities(params: unknown): ClientCapabilities {
     elicitationUrl: elicitation !== undefined && isRecord(elicitation.url),
     roots: roots !== undefined,
     rootsListChanged: roots !== undefined && roots.listChanged === true,
+    sampling: isRecord(caps.sampling),
   };
 }
 
@@ -392,4 +398,236 @@ export function resolveWithinRoots(candidate: string, roots: readonly WorkspaceR
     "PATH_OUTSIDE_ROOTS",
     `path resolves outside every declared workspace root: ${candidate}`,
   );
+}
+
+export interface SamplingTextContent {
+  type: "text";
+  text: string;
+}
+
+export interface SamplingMessage {
+  role: "user" | "assistant";
+  content: SamplingTextContent;
+}
+
+export interface ModelPreferences {
+  hints?: { name: string }[];
+  costPriority?: number;
+  speedPriority?: number;
+  intelligencePriority?: number;
+}
+
+export interface SamplingRequest {
+  messages: SamplingMessage[];
+  maxTokens: number;
+  systemPrompt?: string;
+  includeContext?: "none" | "thisServer" | "allServers";
+  temperature?: number;
+  stopSequences?: string[];
+  modelPreferences?: ModelPreferences;
+  metadata?: Record<string, unknown>;
+}
+
+export interface SamplingResult {
+  role: "assistant";
+  model: string;
+  stopReason?: string;
+  content: SamplingTextContent[];
+  /** All text blocks joined, for callers that only need the prose. */
+  text: string;
+}
+
+/** Ceilings for one sampling request, enforced before anything is sent. */
+export const SAMPLING_MAX_MESSAGES = 64;
+export const SAMPLING_MAX_TEXT_CHARS = 32768;
+export const SAMPLING_MAX_TOKENS = 100000;
+
+const SAMPLING_REQUEST_KEYS = new Set([
+  "messages",
+  "maxTokens",
+  "systemPrompt",
+  "includeContext",
+  "temperature",
+  "stopSequences",
+  "modelPreferences",
+  "metadata",
+]);
+
+function invalidSampling(message: string): ClientCapabilityError {
+  return new ClientCapabilityError("SAMPLING_INVALID_REQUEST", message);
+}
+
+function checkTextBlock(raw: unknown, label: string, code: string): SamplingTextContent {
+  const invalid = (m: string): ClientCapabilityError => new ClientCapabilityError(code, m);
+  if (!isRecord(raw)) throw invalid(`${label} content must be an object`);
+  if (raw.type !== "text") {
+    throw invalid(
+      `${label} content type ${String(raw.type)} is outside the supported text-only subset`,
+    );
+  }
+  if (typeof raw.text !== "string" || raw.text === "") {
+    throw invalid(`${label} text content must be a non-empty string`);
+  }
+  if (raw.text.length > SAMPLING_MAX_TEXT_CHARS) {
+    throw invalid(`${label} text exceeds ${SAMPLING_MAX_TEXT_CHARS} characters`);
+  }
+  return { type: "text", text: raw.text };
+}
+
+/**
+ * Validate a `sampling/createMessage` request against the supported
+ * subset: text-only messages, a bounded `maxTokens`, model
+ * preferences with 0..1 priorities, and the standard context /
+ * temperature / stop-sequence knobs. Anything outside it (image or
+ * audio content, tool-use sampling, unknown keywords) throws
+ * `SAMPLING_INVALID_REQUEST` before anything is sent, so the server
+ * only ever asks for generations it can re-validate on return.
+ */
+export function validateSamplingRequest(raw: unknown): SamplingRequest {
+  if (!isRecord(raw)) throw invalidSampling("sampling request must be an object");
+  for (const key of Object.keys(raw)) {
+    if (!SAMPLING_REQUEST_KEYS.has(key)) {
+      throw invalidSampling(`unsupported sampling request keyword: ${key}`);
+    }
+  }
+  if (
+    !Array.isArray(raw.messages) ||
+    raw.messages.length === 0 ||
+    raw.messages.length > SAMPLING_MAX_MESSAGES
+  ) {
+    throw invalidSampling(`messages must carry 1..${SAMPLING_MAX_MESSAGES} entries`);
+  }
+  const messages: SamplingMessage[] = raw.messages.map((entry, i) => {
+    if (!isRecord(entry)) throw invalidSampling(`message ${i} must be an object`);
+    if (entry.role !== "user" && entry.role !== "assistant") {
+      throw invalidSampling(`message ${i} role must be user or assistant`);
+    }
+    return {
+      role: entry.role,
+      content: checkTextBlock(entry.content, `message ${i}`, "SAMPLING_INVALID_REQUEST"),
+    };
+  });
+  if (
+    !Number.isInteger(raw.maxTokens) ||
+    (raw.maxTokens as number) < 1 ||
+    (raw.maxTokens as number) > SAMPLING_MAX_TOKENS
+  ) {
+    throw invalidSampling(`maxTokens must be an integer in 1..${SAMPLING_MAX_TOKENS}`);
+  }
+  const request: SamplingRequest = { messages, maxTokens: raw.maxTokens as number };
+  if (raw.systemPrompt !== undefined) {
+    if (
+      typeof raw.systemPrompt !== "string" ||
+      raw.systemPrompt === "" ||
+      raw.systemPrompt.length > SAMPLING_MAX_TEXT_CHARS
+    ) {
+      throw invalidSampling("systemPrompt must be a non-empty bounded string");
+    }
+    request.systemPrompt = raw.systemPrompt;
+  }
+  if (raw.includeContext !== undefined) {
+    if (
+      raw.includeContext !== "none" &&
+      raw.includeContext !== "thisServer" &&
+      raw.includeContext !== "allServers"
+    ) {
+      throw invalidSampling("includeContext must be none, thisServer, or allServers");
+    }
+    request.includeContext = raw.includeContext;
+  }
+  if (raw.temperature !== undefined) {
+    if (
+      typeof raw.temperature !== "number" ||
+      !Number.isFinite(raw.temperature) ||
+      raw.temperature < 0 ||
+      raw.temperature > 2
+    ) {
+      throw invalidSampling("temperature must be a finite number in 0..2");
+    }
+    request.temperature = raw.temperature;
+  }
+  if (raw.stopSequences !== undefined) {
+    if (
+      !Array.isArray(raw.stopSequences) ||
+      raw.stopSequences.length > 16 ||
+      !raw.stopSequences.every((v) => typeof v === "string" && v !== "")
+    ) {
+      throw invalidSampling("stopSequences must be at most 16 non-empty strings");
+    }
+    request.stopSequences = [...(raw.stopSequences as string[])];
+  }
+  if (raw.modelPreferences !== undefined) {
+    if (!isRecord(raw.modelPreferences)) {
+      throw invalidSampling("modelPreferences must be an object");
+    }
+    const prefs: ModelPreferences = {};
+    for (const key of Object.keys(raw.modelPreferences)) {
+      if (!["hints", "costPriority", "speedPriority", "intelligencePriority"].includes(key)) {
+        throw invalidSampling(`unsupported modelPreferences keyword: ${key}`);
+      }
+    }
+    if (raw.modelPreferences.hints !== undefined) {
+      const hints = raw.modelPreferences.hints;
+      if (
+        !Array.isArray(hints) ||
+        hints.length > 8 ||
+        !hints.every((h) => isRecord(h) && typeof h.name === "string" && h.name !== "")
+      ) {
+        throw invalidSampling("modelPreferences.hints must be at most 8 {name} entries");
+      }
+      prefs.hints = hints.map((h) => ({ name: (h as { name: string }).name }));
+    }
+    for (const key of ["costPriority", "speedPriority", "intelligencePriority"] as const) {
+      const value = raw.modelPreferences[key];
+      if (value !== undefined) {
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+          throw invalidSampling(`modelPreferences.${key} must be a number in 0..1`);
+        }
+        prefs[key] = value;
+      }
+    }
+    request.modelPreferences = prefs;
+  }
+  if (raw.metadata !== undefined) {
+    if (!isRecord(raw.metadata)) throw invalidSampling("metadata must be an object");
+    request.metadata = raw.metadata;
+  }
+  return request;
+}
+
+/**
+ * Validate a client's `sampling/createMessage` result. The reply must
+ * be an assistant message naming the model that produced it, with
+ * text-only content (one block or an array of blocks); anything else
+ * throws `SAMPLING_INVALID_RESPONSE` rather than letting unvalidated
+ * model output into the caller.
+ */
+export function validateSamplingResult(raw: unknown): SamplingResult {
+  const invalid = (message: string): ClientCapabilityError =>
+    new ClientCapabilityError("SAMPLING_INVALID_RESPONSE", message);
+  if (!isRecord(raw)) throw invalid("sampling result must be an object");
+  if (raw.role !== "assistant") throw invalid("sampling result role must be assistant");
+  if (typeof raw.model !== "string" || raw.model === "") {
+    throw invalid("sampling result must name the model that produced it");
+  }
+  if (raw.stopReason !== undefined && typeof raw.stopReason !== "string") {
+    throw invalid("sampling stopReason must be a string when present");
+  }
+  const blocks = Array.isArray(raw.content) ? raw.content : [raw.content];
+  if (blocks.length === 0) throw invalid("sampling result content must not be empty");
+  const content = blocks.map((block, i) =>
+    checkTextBlock(block, `result block ${i}`, "SAMPLING_INVALID_RESPONSE"),
+  );
+  return {
+    role: "assistant",
+    model: raw.model,
+    ...(raw.stopReason !== undefined ? { stopReason: raw.stopReason as string } : {}),
+    content,
+    text: content.map((b) => b.text).join(""),
+  };
+}
+
+/** SHA-256 of the canonical sampling request — what the audit log records instead of the prompt. */
+export function samplingRequestHash(request: SamplingRequest): string {
+  return `sha256:${createHash("sha256").update(canonicalJson(request), "utf8").digest("hex")}`;
 }

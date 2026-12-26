@@ -5,7 +5,8 @@
  * per transition) -> unsubscribe -> settlement ->
  * resources/list/read -> prompts/list/get -> completion/complete ->
  * elicitation (missing task.create fields) -> roots-scoped
- * workspace.readText. The demo client declares both client
+ * workspace.readText -> sampling/createMessage. The demo client
+ * declares all three client
  * capabilities, answers the server-initiated requests in-process,
  * and prints the server-initiated notifications as they arrive.
  * Run with `npm run demo`.
@@ -25,7 +26,7 @@ const server = new McpServer({
     console.log(`\n> server -> client notification ${notification.method}`);
     console.log(JSON.stringify(notification.params));
   },
-  // Demo client: answers the server-initiated elicitation/roots requests.
+  // Demo client: answers the server-initiated elicitation/roots/sampling requests.
   clientRequest: async (method, params) => {
     console.log(`\n> server -> client ${method}`);
     console.log(JSON.stringify(params));
@@ -36,6 +37,16 @@ const server = new McpServer({
     }
     if (method === "roots/list") {
       const answer = { roots: [{ uri: pathToFileURL(workspaceDir).href, name: "demo-workspace" }] };
+      console.log(`< client answer ${JSON.stringify(answer)}`);
+      return answer;
+    }
+    if (method === "sampling/createMessage") {
+      const answer = {
+        role: "assistant",
+        model: "demo-model-1",
+        stopReason: "endTurn",
+        content: { type: "text", text: "The task is paid and settled." },
+      };
       console.log(`< client answer ${JSON.stringify(answer)}`);
       return answer;
     }
@@ -58,7 +69,7 @@ send("initialize", {
   method: "initialize",
   params: {
     protocolVersion: "2024-11-05",
-    capabilities: { elicitation: { form: {} }, roots: { listChanged: true } },
+    capabilities: { elicitation: { form: {} }, roots: { listChanged: true }, sampling: {} },
     clientInfo: { name: "demo", version: "0" },
   },
 });
@@ -207,6 +218,20 @@ send("workspace.readText notes.txt", {
   method: "tools/call",
   params: { name: "workspace.readText", apiKey: "demo-key", arguments: { path: "notes.txt" } },
 });
+
+// Sampling: ask the client's model to summarize the settled task.
+console.log("\n> sampling/createMessage (server-initiated)");
+console.log(
+  `< ${JSON.stringify(
+    await server.sample({
+      messages: [
+        { role: "user", content: { type: "text", text: "Summarize the settled task in one line." } },
+      ],
+      maxTokens: 128,
+      modelPreferences: { intelligencePriority: 0.8, costPriority: 0.2 },
+    }),
+  )}`,
+);
 
 console.log("\n> audit log (NDJSON export; key fingerprints only, never the key)");
 process.stdout.write(server.exportAuditNdjson());

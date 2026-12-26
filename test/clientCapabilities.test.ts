@@ -55,6 +55,7 @@ test("capability parsing: bare elicitation is form, modes split, malformed reads
     elicitationUrl: false,
     roots: false,
     rootsListChanged: false,
+    sampling: false,
   });
   assert.equal(parseClientCapabilities({ capabilities: { elicitation: {} } }).elicitationForm, true);
   const split = parseClientCapabilities({

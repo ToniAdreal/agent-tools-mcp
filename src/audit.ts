@@ -39,9 +39,18 @@ export type ToolCallOutcome = "SUCCESS" | ToolErrorCategory;
  * requests audit as `ELICITATION` (labeled
  * `elicitation:create:<accept|decline|cancel|error>`, argsHash is the
  * requested-schema hash — user input is never recorded) and
- * `ROOTS_LIST` (labeled `roots/list`, argsHash covers the root URIs).
+ * `ROOTS_LIST` (labeled `roots/list`, argsHash covers the root URIs),
+ * and `SAMPLING` (labeled `sampling:createMessage:<model|error>`,
+ * argsHash is the request hash — prompt and completion text are
+ * never recorded).
  */
-export type AuditAction = "TOOL_CALL" | "RESOURCE_READ" | "PROMPT_GET" | "ELICITATION" | "ROOTS_LIST";
+export type AuditAction =
+  | "TOOL_CALL"
+  | "RESOURCE_READ"
+  | "PROMPT_GET"
+  | "ELICITATION"
+  | "ROOTS_LIST"
+  | "SAMPLING";
 
 export interface ToolErrorMapping {
   /** JSON-RPC error code, or null when delivered as an MCP tool result. */

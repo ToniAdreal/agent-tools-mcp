@@ -27,15 +27,18 @@
  * full list, `params.pageSize` is clamped to the server's configured
  * maximum, the last page omits `nextCursor`, and a tampered, stale, or
  * cross-list cursor fails closed with `INVALID_CURSOR` (-32602).
- * Client capabilities declared in `initialize` gate the two
+ * Client capabilities declared in `initialize` gate the three
  * server-initiated requests (see `client.ts`): `elicitation/create`
  * asks the user for structured input (used by `handleLineAsync` to
  * fill missing `task.create` fields; decline/cancel never executes
  * the tool, accepted content is re-validated against the requested
- * schema), and `roots/list` scopes the `workspace.readText` file
- * tool to declared workspace roots. Undeclared capabilities fail
- * closed. Both round-trips are audited without recording user input
- * or root paths (schema hash / URI hash only).
+ * schema), `roots/list` scopes the `workspace.readText` file tool to
+ * declared workspace roots, and `sampling/createMessage` asks the
+ * client's model for a text completion (bounded request subset,
+ * result re-validated before it reaches the caller). Undeclared
+ * capabilities fail closed. All round-trips are audited without
+ * recording user input, root paths, prompts, or completions (hashes
+ * only).
  *
  * `completion/complete` prefix-completes prompt arguments and resource
  * template variables from declared candidate sets and existing
@@ -83,11 +86,16 @@ import {
   parseClientCapabilities,
   parseRootsResult,
   resolveWithinRoots,
+  samplingRequestHash,
+  validateSamplingRequest,
+  validateSamplingResult,
   validateElicitationResult,
   validateElicitationSchema,
   type ClientCapabilities,
   type ElicitationResult,
   type ElicitationSchema,
+  type SamplingRequest,
+  type SamplingResult,
   type WorkspaceRoot,
 } from "./client.js";
 import { AgentToolsEngine, EngineError, TASK_EVENTS } from "./engine.js";
@@ -342,14 +350,14 @@ export interface McpServerOptions {
   now?: () => number;
   /**
    * Transport for server-initiated client requests
-   * (`elicitation/create`, `roots/list`): sends one JSON-RPC request
+   * (`elicitation/create`, `roots/list`, `sampling/createMessage`): sends one JSON-RPC request
    * to the connected client and resolves with its `result`. The stdio
    * entry point wires this to the same newline channel; in-process
-   * embedders inject their own. Without it, elicitation and roots
+   * embedders inject their own. Without it, elicitation, roots, and sampling
    * fail closed even when the client declared the capabilities.
    */
   clientRequest?: (method: string, params: unknown) => Promise<unknown>;
-  /** Timeout for one client request (elicitation/roots). Default 120000. */
+  /** Timeout for one client request (elicitation/roots/sampling). Default 120000. */
   clientRequestTimeoutMs?: number;
   /**
    * Transport sink for server-initiated notifications
@@ -1243,7 +1251,7 @@ export class McpServer {
   }
 
   private auditClientRequest(
-    action: "ELICITATION" | "ROOTS_LIST",
+    action: "ELICITATION" | "ROOTS_LIST" | "SAMPLING",
     target: string,
     argsHash: string,
     startedAtMs: number,
@@ -1383,6 +1391,55 @@ export class McpServer {
         "ROOTS_LIST",
         "roots/list",
         hashArguments(null),
+        startedAtMs,
+        "TOOL_EXECUTION_FAILED",
+        code,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * Ask the client's model for a completion via
+   * `sampling/createMessage`. Fail-closed at every step: a request
+   * outside the supported text-only subset throws before sending, an
+   * undeclared sampling capability or missing transport throws
+   * before anything is sent, and the client's reply is re-validated
+   * (assistant role, named model, text-only content) before it
+   * reaches the caller. The audit record carries the request hash
+   * and the producing model only — never prompt or completion text.
+   */
+  async sample(request: SamplingRequest): Promise<SamplingResult> {
+    const validated = validateSamplingRequest(request);
+    const requestHash = samplingRequestHash(validated);
+    const startedAtMs = this.now();
+    try {
+      if (!this.capabilities.sampling) {
+        throw new ClientCapabilityError(
+          "SAMPLING_NOT_SUPPORTED",
+          "client did not declare the sampling capability in initialize",
+        );
+      }
+      const raw = await this.requestClient(
+        "sampling/createMessage",
+        validated,
+        "SAMPLING_TIMEOUT",
+      );
+      const result = validateSamplingResult(raw);
+      this.auditClientRequest(
+        "SAMPLING",
+        `sampling:createMessage:${result.model}`,
+        requestHash,
+        startedAtMs,
+        "SUCCESS",
+      );
+      return result;
+    } catch (err) {
+      const code = err instanceof ClientCapabilityError ? err.code : "SAMPLING_FAILED";
+      this.auditClientRequest(
+        "SAMPLING",
+        "sampling:createMessage:error",
+        requestHash,
         startedAtMs,
         "TOOL_EXECUTION_FAILED",
         code,
