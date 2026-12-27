@@ -5,7 +5,8 @@
  * Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`,
  * `resources/list`, `resources/templates/list`, `resources/read`,
  * `resources/subscribe`, `resources/unsubscribe`, `prompts/list`,
- * `prompts/get`, and `completion/complete` — the three MCP primitives
+ * `prompts/get`, `completion/complete`, and `logging/setLevel` — the
+ * three MCP primitives
  * (tools, resources, prompts) plus argument completion and resource
  * subscriptions. Messages without an `id` are notifications and are
  * never answered.
@@ -50,6 +51,21 @@
  * round-trip) stops it before execution and suppresses its
  * response, as the MCP specification requires; cancelling an
  * unknown or completed id is ignored and counted.
+ *
+ * Logging (see `logging.ts`): when a notification sink is wired the
+ * server advertises the `logging` capability and the client sets
+ * the severity threshold with `logging/setLevel` (the eight
+ * RFC 5424 levels; anything else fails closed with
+ * `INVALID_PARAMS` and the threshold stands). Records at or above
+ * the threshold go out as `notifications/message`
+ * (`{ level, logger, data }`); records below it are filtered and
+ * counted, never sent. Built-in tools log the elicitation wait at
+ * `info` and execution failures at `error` (tool name and error
+ * code only — never arguments or user input), and embedder
+ * handlers log through the call context. The threshold is
+ * per-session state: it starts at `info` and a fresh `initialize`
+ * resets it. Without a sink the capability is not advertised and
+ * `logging/setLevel` fails closed with `LOGGING_UNAVAILABLE`.
  *
  * `completion/complete` prefix-completes prompt arguments and resource
  * template variables from declared candidate sets and existing
@@ -150,6 +166,7 @@ import {
   type NotificationSink,
   type NotificationStats,
 } from "./notifications.js";
+import { parseSetLevelParams, type LogLevel } from "./logging.js";
 
 export const PROTOCOL_VERSION = "2024-11-05";
 export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.6.0" } as const;
@@ -165,6 +182,9 @@ export const RESOURCE_NOT_FOUND_CODE = -32004;
 
 /** JSON-RPC code when subscribe is called but no notification sink is wired. */
 export const SUBSCRIPTIONS_UNAVAILABLE_CODE = -32005;
+
+/** JSON-RPC code when logging/setLevel is called but no notification sink is wired. */
+export const LOGGING_UNAVAILABLE_CODE = -32006;
 
 type JsonRpcId = string | number | null;
 
@@ -192,6 +212,16 @@ export interface ToolCallContext {
    * `ProgressValidationError` for a malformed update.
    */
   reportProgress: (update: ProgressUpdate) => boolean;
+  /**
+   * Emit a log record (`notifications/message`) from this call.
+   * The logger defaults to the tool's name; pass `logger` to name
+   * a sub-component instead. Returns false when the record falls
+   * below the client's `logging/setLevel` threshold (filtered and
+   * counted) or no notification sink is wired. Throws
+   * `LogValidationError` for a malformed record (unknown level,
+   * empty logger, non-JSON or over-cap data).
+   */
+  log: (level: LogLevel, data: unknown, logger?: string) => boolean;
   /** True once the client has cancelled this request. */
   isCancelled: () => boolean;
 }
@@ -424,6 +454,7 @@ export class McpServer {
   private readonly clientRequest: McpServerOptions["clientRequest"];
   private readonly clientRequestTimeoutMs: number;
   private capabilities: ClientCapabilities = { ...NO_CLIENT_CAPABILITIES };
+  private initialized = false;
   private rootsCache: WorkspaceRoot[] | null = null;
   private readonly notifications: NotificationHub;
   private readonly requestTracker = new RequestTracker();
@@ -492,6 +523,23 @@ export class McpServer {
    */
   reportProgress(token: ProgressToken, update: ProgressUpdate): boolean {
     return this.notifications.notifyProgress(token, update);
+  }
+
+  /**
+   * Emit one log record (`notifications/message`) outside a tool
+   * call. Delivered only at or above the client's
+   * `logging/setLevel` threshold (default `info`); below it the
+   * record is filtered and counted. Returns true when the sink
+   * accepted it. Throws `LogValidationError` for a malformed
+   * record.
+   */
+  log(level: LogLevel, logger: string, data: unknown): boolean {
+    return this.notifications.notifyLog(level, logger, data);
+  }
+
+  /** The session's current log severity threshold. */
+  logLevel(): LogLevel {
+    return this.notifications.logLevel;
   }
 
   /** Concrete resource URIs the client is subscribed to, sorted. */
@@ -668,9 +716,12 @@ export class McpServer {
         this.capabilities = parseClientCapabilities(params);
         this.rootsCache = null;
         // A fresh initialize is a new session: subscriptions from a
-        // previous session are stale and dropped.
+        // previous session are stale and dropped, and the log
+        // threshold resets to its default.
         this.notifications.clearSubscriptions();
+        this.notifications.resetLogLevel();
         this.notifications.setClientReady(true);
+        this.initialized = true;
         const canNotify = this.notifications.transportWired;
         return result(id, {
           protocolVersion: PROTOCOL_VERSION,
@@ -679,6 +730,9 @@ export class McpServer {
             resources: { subscribe: canNotify, listChanged: canNotify },
             prompts: { listChanged: canNotify },
             completions: {},
+            // Logging needs the notification sink; without one the
+            // capability is not advertised at all.
+            ...(canNotify ? { logging: {} } : {}),
           },
           serverInfo: SERVER_INFO,
         });
@@ -705,9 +759,47 @@ export class McpServer {
         return this.getPrompt(id, params);
       case "completion/complete":
         return this.complete(id, params);
+      case "logging/setLevel":
+        return this.setLogLevel(id, params);
       default:
         return rpcError(id, -32601, "METHOD_NOT_FOUND", `unknown method: ${method}`);
     }
+  }
+
+  /**
+   * `logging/setLevel`: set the session's log severity threshold.
+   * Open like `ping` (it returns no engine data), but fail-closed
+   * on every misuse: no notification sink means the capability was
+   * never advertised (`LOGGING_UNAVAILABLE`), a call before
+   * `initialize` has no session to set, and a malformed level
+   * leaves the current threshold standing.
+   */
+  private setLogLevel(id: JsonRpcId, params: unknown): string {
+    if (!this.notifications.transportWired) {
+      return rpcError(
+        id,
+        LOGGING_UNAVAILABLE_CODE,
+        "LOGGING_UNAVAILABLE",
+        "logging is unavailable: no notification transport is wired",
+      );
+    }
+    if (!this.initialized) {
+      return rpcError(
+        id,
+        -32602,
+        "INVALID_PARAMS",
+        "logging/setLevel requires initialize first",
+        { category: "INVALID_ARGUMENTS" },
+      );
+    }
+    const parsed = parseSetLevelParams(params);
+    if ("error" in parsed) {
+      return rpcError(id, -32602, "INVALID_PARAMS", parsed.error, {
+        category: "INVALID_ARGUMENTS",
+      });
+    }
+    this.notifications.setLogLevel(parsed.level);
+    return result(id, {});
   }
 
   /**
@@ -1605,6 +1697,13 @@ export class McpServer {
         message: "waiting for user input",
       });
     }
+    // Field names only: what is missing is operational metadata,
+    // the values the user is about to type are not logged.
+    this.notifications.notifyLog("info", "elicitation", {
+      event: "elicitation_wait",
+      tool: "task.create",
+      missing: [...missing],
+    });
     let elicited: ElicitationResult;
     try {
       elicited = await this.elicit(
@@ -1822,13 +1921,25 @@ export class McpServer {
               progressToken === undefined
                 ? false
                 : this.notifications.notifyProgress(progressToken, update),
+            log: (level, data, logger) =>
+              this.notifications.notifyLog(level, logger ?? toolName, data),
             isCancelled: () => id !== null && this.requestTracker.isCancelled(id),
           };
           return finishWithProgress(result(id, toolSuccess(handler(args, context))), "SUCCESS");
         }
       }
     } catch (err) {
+      // Structured failure log: tool name and error code only,
+      // never arguments (they may carry secrets or user input).
+      const logFailure = (level: LogLevel, code: string): void => {
+        this.notifications.notifyLog(level, "tools/call", {
+          event: "tool_execution_failed",
+          tool: params.name,
+          code,
+        });
+      };
       if (err instanceof ParamError) {
+        logFailure("warning", "INVALID_PARAMS");
         return finishWithProgress(
           rpcError(id, -32602, "INVALID_PARAMS", err.message, { category: "INVALID_ARGUMENTS" }),
           "INVALID_ARGUMENTS",
@@ -1836,13 +1947,16 @@ export class McpServer {
         );
       }
       if (err instanceof EngineError || err instanceof ClientCapabilityError) {
+        logFailure("error", err.code);
         return finishWithProgress(result(id, toolError(err.code, err.message)), "TOOL_EXECUTION_FAILED", err.code);
       }
       const coded = err instanceof Error ? (err as unknown as { code?: unknown }).code : undefined;
       if (err instanceof Error && typeof coded === "string" && coded !== "") {
         const code = coded;
+        logFailure("error", code);
         return finishWithProgress(result(id, toolError(code, err.message)), "TOOL_EXECUTION_FAILED", code);
       }
+      logFailure("error", "INTERNAL_ERROR");
       const message = err instanceof Error ? err.message : "internal error";
       return finishWithProgress(
         rpcError(id, -32603, "INTERNAL_ERROR", message, { category: "TOOL_EXECUTION_FAILED" }),

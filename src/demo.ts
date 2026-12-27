@@ -6,8 +6,9 @@
  * resources/list/read -> prompts/list/get -> completion/complete ->
  * elicitation (missing task.create fields) -> roots-scoped
  * workspace.readText -> sampling/createMessage -> progress token
- * on a tool call -> a cancellation for an unknown id (ignored,
- * counted). The demo client
+ * on a tool call -> logging/setLevel + a failing tool call (error
+ * log) -> a cancellation for an unknown id (ignored, counted).
+ * The demo client
  * declares all three client
  * capabilities, answers the server-initiated requests in-process,
  * and prints the server-initiated notifications as they arrive.
@@ -248,6 +249,25 @@ send("escrow.quote with progressToken", {
     _meta: { progressToken: "demo-quote-1" },
   },
 });
+
+// Logging: the client sets the severity threshold, then a failing
+// tool call emits a structured notifications/message at error.
+// Below-threshold records are filtered and counted, never sent.
+send("logging/setLevel warning", {
+  jsonrpc: "2.0",
+  id: 20,
+  method: "logging/setLevel",
+  params: { level: "warning" },
+});
+send("task.get (unknown id, logs at error)", {
+  jsonrpc: "2.0",
+  id: 21,
+  method: "tools/call",
+  params: { name: "task.get", apiKey: "demo-key", arguments: { id: "task-999" } },
+});
+console.log(
+  `\n> log threshold ${server.logLevel()}, stats ${JSON.stringify(server.notificationStats())}`,
+);
 
 // Cancellation: cancelling an id that is not in flight is ignored
 // and counted; cancelling an in-flight elicitation wait stops the

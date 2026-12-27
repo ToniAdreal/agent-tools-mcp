@@ -37,6 +37,13 @@
  * does not exceed the last value sent for that token is suppressed
  * and counted, never put on the wire. `finishProgress` forgets a
  * token when its request ends, so a later request may reuse it.
+ *
+ * Log records (`notifications/message`, see `logging.ts`) ride the
+ * same sink too. The hub holds the session's severity threshold
+ * (set by `logging/setLevel`, default `info`, reset by a fresh
+ * `initialize`): a record below the threshold is filtered and
+ * counted, never put on the wire, so a client that asked for
+ * warnings only can verify it was not spammed with debug output.
  */
 
 import {
@@ -44,9 +51,16 @@ import {
   type ProgressToken,
   type ProgressUpdate,
 } from "./progress.js";
+import {
+  DEFAULT_LOG_LEVEL,
+  logSeverity,
+  validateLogMessage,
+  type LogLevel,
+} from "./logging.js";
 
 /** Notification methods this server can send. */
 export type ServerNotificationMethod =
+  | "notifications/message"
   | "notifications/progress"
   | "notifications/resources/updated"
   | "notifications/resources/list_changed"
@@ -90,6 +104,12 @@ export interface NotificationStats {
   suppressed: number;
   /** Progress notifications handed to the sink without it throwing. */
   progress: number;
+  /** Current log severity threshold for this session. */
+  logLevel: LogLevel;
+  /** Log records handed to the sink without it throwing. */
+  logSent: number;
+  /** Log records withheld for falling below the threshold. */
+  logFiltered: number;
 }
 
 export class NotificationHub {
@@ -101,6 +121,9 @@ export class NotificationHub {
   private suppressed = 0;
   private progressSent = 0;
   private readonly lastProgress = new Map<string, number>();
+  private logThreshold: LogLevel = DEFAULT_LOG_LEVEL;
+  private logSent = 0;
+  private logFiltered = 0;
 
   constructor(sink?: NotificationSink) {
     this.sink = sink;
@@ -201,6 +224,43 @@ export class NotificationHub {
     this.lastProgress.delete(`${typeof token}:${String(token)}`);
   }
 
+  /** The session's current log severity threshold. */
+  get logLevel(): LogLevel {
+    return this.logThreshold;
+  }
+
+  /** Set the log severity threshold (`logging/setLevel`). */
+  setLogLevel(level: LogLevel): void {
+    this.logThreshold = level;
+  }
+
+  /** Reset the threshold to the default (a fresh `initialize` is a new session). */
+  resetLogLevel(): void {
+    this.logThreshold = DEFAULT_LOG_LEVEL;
+  }
+
+  /**
+   * Emit one log record as `notifications/message`. The record is
+   * validated first (a malformed record throws
+   * `LogValidationError` — embedder misuse should be loud); a
+   * well-formed record below the session threshold is filtered
+   * and counted instead of reaching the wire. Returns true when
+   * the sink accepted the notification.
+   */
+  notifyLog(level: LogLevel, logger: string, data: unknown): boolean {
+    const validated = validateLogMessage(level, logger, data);
+    if (logSeverity(validated.level) < logSeverity(this.logThreshold)) {
+      this.logFiltered += 1;
+      return false;
+    }
+    const delivered = this.deliver({
+      method: "notifications/message",
+      params: { level: validated.level, logger: validated.logger, data: validated.data },
+    });
+    if (delivered) this.logSent += 1;
+    return delivered;
+  }
+
   stats(): NotificationStats {
     return {
       subscriptions: this.subscribedUris.size,
@@ -208,6 +268,9 @@ export class NotificationHub {
       failed: this.failed,
       suppressed: this.suppressed,
       progress: this.progressSent,
+      logLevel: this.logThreshold,
+      logSent: this.logSent,
+      logFiltered: this.logFiltered,
     };
   }
 

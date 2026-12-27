@@ -9,7 +9,8 @@
  * (`elicitation/create`, `roots/list`, `sampling/createMessage`)
  * go out on stdout with
  * `srv-<n>` ids, server-initiated notifications
- * (`notifications/resources/updated`, list-changed, progress) go out as
+ * (`notifications/resources/updated`, list-changed, progress, log
+ * messages) go out as
  * method lines without an `id`, and incoming lines that are
  * responses to server requests (an `id` plus `result`/`error`, no
  * `method`) resolve the pending request instead of being
@@ -20,6 +21,7 @@ import { McpServer } from "./server.js";
 
 export {
   COMPLETION_MAX_VALUES,
+  LOGGING_UNAVAILABLE_CODE,
   McpServer,
   TOOLS,
   PROTOCOL_VERSION,
@@ -49,6 +51,18 @@ export type {
   ProgressToken,
   ProgressUpdate,
 } from "./progress.js";
+export {
+  DEFAULT_LOG_LEVEL,
+  LOG_DATA_MAX_CHARS,
+  LOG_LEVELS,
+  LOGGER_NAME_MAX_LENGTH,
+  LogValidationError,
+  isLogLevel,
+  logSeverity,
+  parseSetLevelParams,
+  validateLogMessage,
+} from "./logging.js";
+export type { LogLevel } from "./logging.js";
 export { NotificationHub } from "./notifications.js";
 export type {
   ListChangedSurface,
