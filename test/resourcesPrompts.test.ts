@@ -74,7 +74,7 @@ test("capability declaration matches the implemented method set", () => {
   const server = makeServer();
   const init = call(server, "initialize", {});
   const capabilities = init.result?.capabilities as Record<string, Record<string, unknown>>;
-  assert.deepEqual(Object.keys(capabilities).sort(), ["completions", "prompts", "resources", "tools"]);
+  assert.deepEqual(Object.keys(capabilities).sort(), ["completions", "prompts", "resources", "tasks", "tools"]);
   // This harness wires no notification sink, so subscribe is
   // advertised unavailable and the method fails closed to match.
   assert.equal(capabilities.resources?.subscribe, false);

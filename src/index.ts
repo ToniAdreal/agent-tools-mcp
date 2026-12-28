@@ -10,7 +10,7 @@
  * go out on stdout with
  * `srv-<n>` ids, server-initiated notifications
  * (`notifications/resources/updated`, list-changed, progress, log
- * messages) go out as
+ * messages, task status) go out as
  * method lines without an `id`, and incoming lines that are
  * responses to server requests (an `id` plus `result`/`error`, no
  * `method`) resolve the pending request instead of being
@@ -22,6 +22,11 @@ import { McpServer } from "./server.js";
 export {
   COMPLETION_MAX_VALUES,
   LOGGING_UNAVAILABLE_CODE,
+  TASK_CANCELLED_CODE,
+  TASK_EXPIRED_CODE,
+  TASK_NOT_FOUND_CODE,
+  TASK_NOT_READY_CODE,
+  TASK_REGISTRY_FULL_CODE,
   McpServer,
   TOOLS,
   PROTOCOL_VERSION,
@@ -63,6 +68,24 @@ export {
   validateLogMessage,
 } from "./logging.js";
 export type { LogLevel } from "./logging.js";
+export {
+  DEFAULT_MAX_TASKS,
+  DEFAULT_TASK_POLL_INTERVAL_MS,
+  DEFAULT_TASK_TTL_MS,
+  MAX_TASK_TTL_MS,
+  TaskRegistry,
+  TaskRegistryFullError,
+  parseTaskAugmentation,
+  parseTaskIdParams,
+} from "./tasks.js";
+export type {
+  McpTask,
+  McpTaskStatus,
+  TaskOutcome,
+  TaskRegistryOptions,
+  TaskStats,
+  TaskSupport,
+} from "./tasks.js";
 export { NotificationHub } from "./notifications.js";
 export type {
   ListChangedSurface,

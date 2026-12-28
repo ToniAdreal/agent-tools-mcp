@@ -67,6 +67,7 @@ test("capability advertisement matches the wired transport", () => {
     resources: { subscribe: true, listChanged: true },
     prompts: { listChanged: true },
     completions: {},
+    tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } } },
     logging: {},
   });
 
@@ -77,6 +78,7 @@ test("capability advertisement matches the wired transport", () => {
     resources: { subscribe: false, listChanged: false },
     prompts: { listChanged: false },
     completions: {},
+    tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } } },
   });
   const rejected = subscribe(bare, "audit://recent");
   assert.equal(rejected.error?.code, -32005);
@@ -396,6 +398,7 @@ test("hub suppresses unsubscribed updates and pre-initialize list changes", () =
     logLevel: "info",
     logSent: 0,
     logFiltered: 0,
+    taskStatus: 0,
   });
 
   hub.setClientReady(true);
@@ -415,5 +418,6 @@ test("hub suppresses unsubscribed updates and pre-initialize list changes", () =
     logLevel: "info",
     logSent: 0,
     logFiltered: 0,
+    taskStatus: 0,
   });
 });

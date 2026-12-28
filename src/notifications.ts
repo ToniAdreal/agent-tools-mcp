@@ -44,6 +44,13 @@
  * `initialize`): a record below the threshold is filtered and
  * counted, never put on the wire, so a client that asked for
  * warnings only can verify it was not spammed with debug output.
+ *
+ * Task status transitions (`notifications/tasks/status`, see
+ * `tasks.ts`) ride the same sink: when a long-running task reaches
+ * a terminal state the hub pushes the full task object, so a
+ * connected client need not poll. Without a sink the announcement
+ * is suppressed and counted and polling `tasks/get` still works —
+ * the notification is a courtesy, the registry is the truth.
  */
 
 import {
@@ -51,6 +58,7 @@ import {
   type ProgressToken,
   type ProgressUpdate,
 } from "./progress.js";
+import type { McpTask } from "./tasks.js";
 import {
   DEFAULT_LOG_LEVEL,
   logSeverity,
@@ -60,6 +68,7 @@ import {
 
 /** Notification methods this server can send. */
 export type ServerNotificationMethod =
+  | "notifications/tasks/status"
   | "notifications/message"
   | "notifications/progress"
   | "notifications/resources/updated"
@@ -110,6 +119,8 @@ export interface NotificationStats {
   logSent: number;
   /** Log records withheld for falling below the threshold. */
   logFiltered: number;
+  /** Task status notifications handed to the sink without it throwing. */
+  taskStatus: number;
 }
 
 export class NotificationHub {
@@ -124,6 +135,7 @@ export class NotificationHub {
   private logThreshold: LogLevel = DEFAULT_LOG_LEVEL;
   private logSent = 0;
   private logFiltered = 0;
+  private taskStatusSent = 0;
 
   constructor(sink?: NotificationSink) {
     this.sink = sink;
@@ -261,6 +273,20 @@ export class NotificationHub {
     return delivered;
   }
 
+  /**
+   * Announce a long-running task's status transition with the full
+   * task object. Returns true when the sink accepted it; without a
+   * sink it is suppressed and counted (polling still works).
+   */
+  notifyTaskStatus(task: McpTask): boolean {
+    const delivered = this.deliver({
+      method: "notifications/tasks/status",
+      params: { ...task },
+    });
+    if (delivered) this.taskStatusSent += 1;
+    return delivered;
+  }
+
   stats(): NotificationStats {
     return {
       subscriptions: this.subscribedUris.size,
@@ -271,6 +297,7 @@ export class NotificationHub {
       logLevel: this.logThreshold,
       logSent: this.logSent,
       logFiltered: this.logFiltered,
+      taskStatus: this.taskStatusSent,
     };
   }
 

@@ -41,6 +41,9 @@ export type ToolCallOutcome = "SUCCESS" | ToolErrorCategory;
  * requested-schema hash — user input is never recorded) and
  * `ROOTS_LIST` (labeled `roots/list`, argsHash covers the root URIs),
  * and `SAMPLING` (labeled `sampling:createMessage:<model|error>`,
+ * and `MCP_TASK` for the long-running-task surface (`tasks/get`,
+ * `tasks/result`, `tasks/cancel`, `tasks/list`, labeled by method;
+ * the task id is covered by the argument hash, never stored),
  * argsHash is the request hash — prompt and completion text are
  * never recorded).
  */
@@ -50,7 +53,8 @@ export type AuditAction =
   | "PROMPT_GET"
   | "ELICITATION"
   | "ROOTS_LIST"
-  | "SAMPLING";
+  | "SAMPLING"
+  | "MCP_TASK";
 
 export interface ToolErrorMapping {
   /** JSON-RPC error code, or null when delivered as an MCP tool result. */

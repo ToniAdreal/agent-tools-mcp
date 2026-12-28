@@ -7,7 +7,8 @@
  * elicitation (missing task.create fields) -> roots-scoped
  * workspace.readText -> sampling/createMessage -> progress token
  * on a tool call -> logging/setLevel + a failing tool call (error
- * log) -> a cancellation for an unknown id (ignored, counted).
+ * log) -> a cancellation for an unknown id (ignored, counted) ->
+ * a task-augmented tool call (handle, poll, result).
  * The demo client
  * declares all three client
  * capabilities, answers the server-initiated requests in-process,
@@ -278,6 +279,44 @@ send("notifications/cancelled (unknown id)", {
   params: { requestId: 999, reason: "demo" },
 });
 console.log(`\n> cancellation stats ${JSON.stringify(server.cancellationStats())}`);
+
+// Long-running tasks: params.task on tools/call returns a handle
+// immediately; the client polls tasks/get and replays the stored
+// outcome with tasks/result (which never blocks: TASK_NOT_READY
+// while working). Terminal transitions also push
+// notifications/tasks/status.
+const taskCreated = send("escrow.quote as a long-running task (params.task)", {
+  jsonrpc: "2.0",
+  id: 22,
+  method: "tools/call",
+  params: {
+    name: "escrow.quote",
+    apiKey: "demo-key",
+    arguments: { amountCents: 25000 },
+    task: { ttl: 60000 },
+  },
+});
+const mcpTask = (taskCreated.result as { task: { taskId: string } }).task;
+send("tasks/result while working (TASK_NOT_READY, never blocks)", {
+  jsonrpc: "2.0",
+  id: 23,
+  method: "tasks/result",
+  params: { taskId: mcpTask.taskId, apiKey: "demo-key" },
+});
+await new Promise((resolve) => setImmediate(resolve));
+send("tasks/get after settle", {
+  jsonrpc: "2.0",
+  id: 24,
+  method: "tasks/get",
+  params: { taskId: mcpTask.taskId, apiKey: "demo-key" },
+});
+send("tasks/result replays the stored outcome", {
+  jsonrpc: "2.0",
+  id: 25,
+  method: "tasks/result",
+  params: { taskId: mcpTask.taskId, apiKey: "demo-key" },
+});
+console.log(`\n> task stats ${JSON.stringify(server.taskStats())}`);
 
 console.log("\n> audit log (NDJSON export; key fingerprints only, never the key)");
 process.stdout.write(server.exportAuditNdjson());

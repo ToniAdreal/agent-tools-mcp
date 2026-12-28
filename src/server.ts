@@ -5,7 +5,9 @@
  * Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`,
  * `resources/list`, `resources/templates/list`, `resources/read`,
  * `resources/subscribe`, `resources/unsubscribe`, `prompts/list`,
- * `prompts/get`, `completion/complete`, and `logging/setLevel` — the
+ * `prompts/get`, `completion/complete`, `logging/setLevel`, and the
+ * long-running-task surface `tasks/get`, `tasks/result`,
+ * `tasks/cancel`, `tasks/list` — the
  * three MCP primitives
  * (tools, resources, prompts) plus argument completion and resource
  * subscriptions. Messages without an `id` are notifications and are
@@ -67,6 +69,30 @@
  * resets it. Without a sink the capability is not advertised and
  * `logging/setLevel` fails closed with `LOGGING_UNAVAILABLE`.
  *
+ * Long-running tasks (see `tasks.ts`): a `tools/call` carrying
+ * `params.task` runs in the background — embedder handlers may be
+ * `async` — and immediately returns a task handle
+ * (`working`/`completed`/`failed`/`cancelled`) instead of the tool
+ * result. The client polls `tasks/get`, replays the stored outcome
+ * (tool result or JSON-RPC error, exactly as the synchronous call
+ * would have returned) with `tasks/result`, abandons work with
+ * `tasks/cancel` (the handler's abort signal fires, the same
+ * cooperative signal `notifications/cancelled` drives), and pages
+ * handles with `tasks/list`. `tasks/result` never blocks: a working
+ * task fails closed with `TASK_NOT_READY`. Each tool declares
+ * `execution.taskSupport` (`optional` for the built-ins, `forbidden`
+ * by default for embedder tools, `required` tools refuse synchronous
+ * calls). The `ttl` retention window (client-requested, server-clamped)
+ * bounds both the working period and result retention; expiry is lazy
+ * and fail-closed (`TASK_EXPIRED`, distinct from `TASK_NOT_FOUND` via
+ * bounded tombstones), terminal transitions push
+ * `notifications/tasks/status` when a sink is wired, and progress
+ * tokens / log records from the handler keep flowing for the task's
+ * whole life, not just the creating request. The original call is
+ * audited once, when the task settles, is cancelled, or expires;
+ * every `tasks/*` call is guarded and audited under `MCP_TASK`.
+ * Tasks are in-process state and die with the process.
+ *
  * `completion/complete` prefix-completes prompt arguments and resource
  * template variables from declared candidate sets and existing
  * resource URI segments, capped with a `hasMore` flag.
@@ -75,7 +101,8 @@
  * `resources/templates/list`, `prompts/list`) are open. Everything
  * that returns engine data (`tools/call`, `resources/list`,
  * `resources/read`, `resources/subscribe`, `resources/unsubscribe`,
- * `prompts/get`, `completion/complete`) requires a per-call API key
+ * `prompts/get`, `completion/complete`, `tasks/get`, `tasks/result`,
+ * `tasks/cancel`, `tasks/list`) requires a per-call API key
  * (`params.apiKey`) checked in constant time against the key the
  * server was constructed with; a missing or wrong key returns a
  * JSON-RPC error and nothing executes or is read.
@@ -167,9 +194,19 @@ import {
   type NotificationStats,
 } from "./notifications.js";
 import { parseSetLevelParams, type LogLevel } from "./logging.js";
+import {
+  TaskRegistry,
+  TaskRegistryFullError,
+  parseTaskAugmentation,
+  parseTaskIdParams,
+  type McpTask,
+  type TaskOutcome,
+  type TaskStats,
+  type TaskSupport,
+} from "./tasks.js";
 
 export const PROTOCOL_VERSION = "2024-11-05";
-export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.6.0" } as const;
+export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.7.0" } as const;
 
 /** Default ceiling for one `workspace.readText` read (64 KiB). */
 export const WORKSPACE_READ_MAX_BYTES = 65536;
@@ -186,12 +223,36 @@ export const SUBSCRIPTIONS_UNAVAILABLE_CODE = -32005;
 /** JSON-RPC code when logging/setLevel is called but no notification sink is wired. */
 export const LOGGING_UNAVAILABLE_CODE = -32006;
 
+/** JSON-RPC code for a taskId this server never issued (or whose tombstone aged out). */
+export const TASK_NOT_FOUND_CODE = -32007;
+
+/** JSON-RPC code when tasks/result is called on a still-working task (never blocks). */
+export const TASK_NOT_READY_CODE = -32008;
+
+/** JSON-RPC code when a task's ttl retention window has expired. */
+export const TASK_EXPIRED_CODE = -32009;
+
+/** JSON-RPC code when tasks/result is called on a cancelled task. */
+export const TASK_CANCELLED_CODE = -32010;
+
+/** JSON-RPC code when the bounded task registry holds only unexpired tasks. */
+export const TASK_REGISTRY_FULL_CODE = -32011;
+
 type JsonRpcId = string | number | null;
 
 export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /**
+   * Long-running-task support declaration (MCP `execution.taskSupport`):
+   * `optional` tools may run synchronously or as a task, `required`
+   * tools refuse synchronous calls, `forbidden` tools refuse
+   * task-augmented calls. Built-ins declare `optional`; embedder
+   * tools default to `forbidden` when undeclared, as the
+   * specification prescribes.
+   */
+  execution?: { taskSupport: TaskSupport };
 }
 
 /**
@@ -224,6 +285,14 @@ export interface ToolCallContext {
   log: (level: LogLevel, data: unknown, logger?: string) => boolean;
   /** True once the client has cancelled this request. */
   isCancelled: () => boolean;
+  /**
+   * Abort signal for this call: fires when the client cancels the
+   * request (`notifications/cancelled`) or, for a task-augmented
+   * call, when the task is cancelled (`tasks/cancel`) or expires.
+   * Cooperative: a handler that ignores it and finishes anyway has
+   * its result discarded once the task is terminal.
+   */
+  signal: AbortSignal;
 }
 
 /**
@@ -231,11 +300,16 @@ export interface ToolCallContext {
  * object (the handler owns its validation) plus the call context,
  * and returns the payload carried in `structuredContent`. Throw an
  * `Error` with a string `code` property to surface a named tool error.
+ * An `async` handler (or one returning a promise) only runs under
+ * task-augmented execution (`params.task` on `tools/call`, with
+ * `execution.taskSupport` declared `optional` or `required`); a
+ * synchronous call to it fails closed with `ASYNC_TOOL_REQUIRES_TASK`
+ * before the handler body runs.
  */
 export type CustomToolHandler = (
   args: Record<string, unknown>,
   context: ToolCallContext,
-) => unknown;
+) => unknown | Promise<unknown>;
 
 /**
  * Renderer for an embedder-registered prompt. Receives the validated
@@ -247,6 +321,7 @@ export const TOOLS: ToolDefinition[] = [
   {
     name: "task.create",
     description: "Create a task in DRAFT state with an integer-cent amount.",
+    execution: { taskSupport: "optional" },
     inputSchema: {
       type: "object",
       properties: {
@@ -262,6 +337,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "task.advance",
     description:
       "Advance a task with a lifecycle event: publish, start, submit, approve, pay, or cancel.",
+    execution: { taskSupport: "optional" },
     inputSchema: {
       type: "object",
       properties: {
@@ -275,6 +351,7 @@ export const TOOLS: ToolDefinition[] = [
   {
     name: "task.get",
     description: "Fetch a task by id, including its lifecycle history.",
+    execution: { taskSupport: "optional" },
     inputSchema: {
       type: "object",
       properties: { id: { type: "string" } },
@@ -286,6 +363,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "escrow.quote",
     description:
       "Quote an escrow deposit: fee in basis points (default 250) rounded up to the next cent, charged on top of the amount.",
+    execution: { taskSupport: "optional" },
     inputSchema: {
       type: "object",
       properties: {
@@ -301,6 +379,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "workspace.readText",
     description:
       "Read a UTF-8 text file inside a client-declared workspace root (roots/list). Paths resolving outside every root, including via symlinks, are refused. Requires the client to have declared the roots capability and the server to have fetched roots.",
+    execution: { taskSupport: "optional" },
     inputSchema: {
       type: "object",
       properties: {
@@ -314,6 +393,7 @@ export const TOOLS: ToolDefinition[] = [
   {
     name: "settlement.status",
     description: "Report the settlement state derived from a task's lifecycle state.",
+    execution: { taskSupport: "optional" },
     inputSchema: {
       type: "object",
       properties: { taskId: { type: "string" } },
@@ -441,6 +521,25 @@ export interface McpServerOptions {
    * unavailable and the advertised capabilities say so.
    */
   clientNotification?: NotificationSink;
+  /**
+   * Retention window for a long-running task when the client
+   * requests no `ttl` (milliseconds from creation, covering the
+   * working period and result retention; clamped to one hour).
+   * Default 300000.
+   */
+  taskTtlMs?: number;
+  /** Suggested `tasks/get` poll interval reported on task objects. Default 1000. */
+  taskPollIntervalMs?: number;
+  /** Bound on retained task records. Default 1000. */
+  maxTasks?: number;
+}
+
+/** Runtime wiring for one working task, finalized exactly once. */
+interface TaskRuntime {
+  controller: AbortController;
+  finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string;
+  progressToken?: ProgressToken;
+  finalized: boolean;
 }
 
 export class McpServer {
@@ -463,6 +562,9 @@ export class McpServer {
     ...p,
     arguments: p.arguments.map((a) => ({ ...a })),
   }));
+  private readonly taskRegistry: TaskRegistry;
+  private readonly taskRuntimes = new Map<string, TaskRuntime>();
+  private readonly requestAbortControllers = new Map<string, AbortController>();
   private readonly customTools = new Map<string, CustomToolHandler>();
   private readonly customPrompts = new Map<string, CustomPromptRenderer>();
 
@@ -487,6 +589,14 @@ export class McpServer {
     }
     this.maxCompletionValues = maxCompletionValues;
     this.clientRequest = options.clientRequest;
+    this.taskRegistry = new TaskRegistry({
+      now: this.now,
+      ...(options.taskTtlMs !== undefined ? { defaultTtlMs: options.taskTtlMs } : {}),
+      ...(options.taskPollIntervalMs !== undefined
+        ? { pollIntervalMs: options.taskPollIntervalMs }
+        : {}),
+      ...(options.maxTasks !== undefined ? { maxTasks: options.maxTasks } : {}),
+    });
     this.notifications = new NotificationHub(options.clientNotification);
     const clientRequestTimeoutMs = options.clientRequestTimeoutMs ?? 120000;
     if (!Number.isInteger(clientRequestTimeoutMs) || clientRequestTimeoutMs < 1) {
@@ -513,6 +623,51 @@ export class McpServer {
   /** Cancellation counters (in-flight / cancelled / ignored). */
   cancellationStats(): CancellationStats {
     return this.requestTracker.stats();
+  }
+
+  /**
+   * Long-running-task counters (retained by status, expired,
+   * discarded late results). Reading them enforces lazy ttl expiry.
+   */
+  taskStats(): TaskStats {
+    this.sweepExpiredTasks();
+    return this.taskRegistry.stats();
+  }
+
+  /**
+   * Finalize one working task's runtime exactly once: forget its
+   * progress token and append the original `tools/call` audit
+   * record with the task's true outcome and duration.
+   */
+  private finalizeTaskRuntime(
+    taskId: string,
+    outcome: ToolCallOutcome,
+    errorCode?: string,
+  ): void {
+    const runtime = this.taskRuntimes.get(taskId);
+    if (runtime === undefined || runtime.finalized) return;
+    runtime.finalized = true;
+    this.taskRuntimes.delete(taskId);
+    if (runtime.progressToken !== undefined) {
+      this.notifications.finishProgress(runtime.progressToken);
+    }
+    runtime.finish("", outcome, errorCode);
+  }
+
+  /**
+   * Enforce lazy ttl expiry before any registry access: expired
+   * working tasks have their handler signal aborted and their
+   * audit record finalized as `TASK_EXPIRED`, so no task is ever
+   * observed past its retention window.
+   */
+  private sweepExpiredTasks(): void {
+    for (const expired of this.taskRegistry.sweepExpired()) {
+      const runtime = this.taskRuntimes.get(expired.taskId);
+      if (runtime !== undefined) runtime.controller.abort();
+      if (expired.wasWorking) {
+        this.finalizeTaskRuntime(expired.taskId, "TOOL_EXECUTION_FAILED", "TASK_EXPIRED");
+      }
+    }
   }
 
   /**
@@ -577,10 +732,31 @@ export class McpServer {
     if (typeof handler !== "function") {
       throw new Error(`tool ${definition.name} requires a handler function`);
     }
+    if (definition.execution !== undefined) {
+      if (!isRecord(definition.execution)) {
+        throw new Error(`tool ${definition.name} execution must be an object`);
+      }
+      for (const key of Object.keys(definition.execution)) {
+        if (key !== "taskSupport") {
+          throw new Error(`tool ${definition.name} has unknown execution field: ${key}`);
+        }
+      }
+      const support = definition.execution.taskSupport;
+      if (support !== "forbidden" && support !== "optional" && support !== "required") {
+        throw new Error(
+          `tool ${definition.name} execution.taskSupport must be forbidden, optional, or required`,
+        );
+      }
+    }
     if (this.tools.some((t) => t.name === definition.name)) {
       throw new Error(`tool already registered: ${definition.name}`);
     }
-    this.tools.push({ ...definition });
+    this.tools.push({
+      ...definition,
+      ...(definition.execution !== undefined
+        ? { execution: { ...definition.execution } }
+        : {}),
+    });
     this.customTools.set(definition.name, handler);
     this.notifications.notifyListChanged("tools");
   }
@@ -694,6 +870,9 @@ export class McpServer {
           this.requestTracker.cancel("\u0000malformed-cancelled-notification");
         } else {
           this.requestTracker.cancel(cancelled.requestId, cancelled.reason);
+          this.requestAbortControllers
+            .get(`${typeof cancelled.requestId}:${String(cancelled.requestId)}`)
+            ?.abort();
         }
       }
       return null; // notification: never answered
@@ -730,6 +909,9 @@ export class McpServer {
             resources: { subscribe: canNotify, listChanged: canNotify },
             prompts: { listChanged: canNotify },
             completions: {},
+            // Long-running tasks work by polling even without a
+            // notification sink; the sink only adds status pushes.
+            tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } } },
             // Logging needs the notification sink; without one the
             // capability is not advertised at all.
             ...(canNotify ? { logging: {} } : {}),
@@ -761,6 +943,14 @@ export class McpServer {
         return this.complete(id, params);
       case "logging/setLevel":
         return this.setLogLevel(id, params);
+      case "tasks/get":
+        return this.getTask(id, params);
+      case "tasks/result":
+        return this.taskResult(id, params);
+      case "tasks/cancel":
+        return this.cancelTask(id, params);
+      case "tasks/list":
+        return this.listTasks(id, params);
       default:
         return rpcError(id, -32601, "METHOD_NOT_FOUND", `unknown method: ${method}`);
     }
@@ -1745,6 +1935,505 @@ export class McpServer {
     return this.handleLine(JSON.stringify(merged));
   }
 
+  /**
+   * Shared head of the guarded `tasks/*` methods: parse the taskId
+   * fail-closed, then auth + rate limit, audited under `MCP_TASK`
+   * labeled by method (the task id itself is covered by the
+   * argument hash, never stored). Returns the blocking response,
+   * or the parsed taskId with the audit `finish`.
+   */
+  private beginTaskMethod(
+    id: JsonRpcId,
+    method: string,
+    params: unknown,
+  ):
+    | { blocked: string }
+    | {
+        taskId: string;
+        finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string;
+      } {
+    const parsed = parseTaskIdParams(method, params);
+    const { keyFingerprint, finish } = this.beginAudited(
+      params,
+      "MCP_TASK",
+      method,
+      "error" in parsed ? null : { taskId: parsed.taskId },
+    );
+    if ("error" in parsed) {
+      return {
+        blocked: finish(
+          rpcError(id, -32602, "INVALID_PARAMS", parsed.error, {
+            category: "INVALID_ARGUMENTS",
+          }),
+          "INVALID_ARGUMENTS",
+          "INVALID_PARAMS",
+        ),
+      };
+    }
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    if (blocked !== null) return { blocked };
+    this.sweepExpiredTasks();
+    return { taskId: parsed.taskId, finish };
+  }
+
+  /** Named task-lookup failure (`TASK_NOT_FOUND` / `TASK_EXPIRED`) as a response. */
+  private taskLookupError(
+    id: JsonRpcId,
+    taskId: string,
+    lookup: "expired" | undefined,
+    finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string,
+  ): string {
+    if (lookup === "expired") {
+      return finish(
+        rpcError(
+          id,
+          TASK_EXPIRED_CODE,
+          "TASK_EXPIRED",
+          `task ${taskId} expired: its ttl retention window has passed and the result is gone`,
+          { category: "TOOL_EXECUTION_FAILED" },
+        ),
+        "TOOL_EXECUTION_FAILED",
+        "TASK_EXPIRED",
+      );
+    }
+    return finish(
+      rpcError(id, TASK_NOT_FOUND_CODE, "TASK_NOT_FOUND", `unknown task id: ${taskId}`, {
+        category: "TOOL_EXECUTION_FAILED",
+      }),
+      "TOOL_EXECUTION_FAILED",
+      "TASK_NOT_FOUND",
+    );
+  }
+
+  /** `tasks/get`: poll one task's status. Guarded and audited like a tool call. */
+  private getTask(id: JsonRpcId, params: unknown): string {
+    const begun = this.beginTaskMethod(id, "tasks/get", params);
+    if ("blocked" in begun) return begun.blocked;
+    const view = this.taskRegistry.get(begun.taskId);
+    if (view === undefined || view === "expired") {
+      return this.taskLookupError(id, begun.taskId, view, begun.finish);
+    }
+    return begun.finish(result(id, view), "SUCCESS");
+  }
+
+  /**
+   * `tasks/result`: replay the stored outcome of a terminal task —
+   * the tool result or JSON-RPC error exactly as the synchronous
+   * call would have returned it. Never blocks: a working task
+   * fails closed with `TASK_NOT_READY` (poll `tasks/get`), a
+   * cancelled task with `TASK_CANCELLED`.
+   */
+  private taskResult(id: JsonRpcId, params: unknown): string {
+    const begun = this.beginTaskMethod(id, "tasks/result", params);
+    if ("blocked" in begun) return begun.blocked;
+    const outcome = this.taskRegistry.outcome(begun.taskId);
+    if (outcome === undefined || outcome === "expired") {
+      return this.taskLookupError(id, begun.taskId, outcome, begun.finish);
+    }
+    if (outcome === "working") {
+      return begun.finish(
+        rpcError(
+          id,
+          TASK_NOT_READY_CODE,
+          "TASK_NOT_READY",
+          `task ${begun.taskId} is still working; poll tasks/get instead of blocking on tasks/result`,
+          { category: "TOOL_EXECUTION_FAILED" },
+        ),
+        "TOOL_EXECUTION_FAILED",
+        "TASK_NOT_READY",
+      );
+    }
+    if (outcome === "cancelled") {
+      return begun.finish(
+        rpcError(id, TASK_CANCELLED_CODE, "TASK_CANCELLED", `task ${begun.taskId} was cancelled`, {
+          category: "TOOL_EXECUTION_FAILED",
+        }),
+        "TOOL_EXECUTION_FAILED",
+        "TASK_CANCELLED",
+      );
+    }
+    if (outcome.kind === "result") {
+      const structured = isRecord(outcome.value) ? outcome.value.structuredContent : undefined;
+      const errorBody = isRecord(structured) ? structured.error : undefined;
+      const domainCode =
+        isRecord(errorBody) && typeof errorBody.code === "string" ? errorBody.code : undefined;
+      const isError = isRecord(outcome.value) && outcome.value.isError === true;
+      return begun.finish(
+        result(id, outcome.value),
+        isError ? "TOOL_EXECUTION_FAILED" : "SUCCESS",
+        isError ? domainCode : undefined,
+      );
+    }
+    const auditOutcome: ToolCallOutcome =
+      outcome.category === "INVALID_ARGUMENTS" || outcome.category === "UNKNOWN_TOOL"
+        ? outcome.category
+        : "TOOL_EXECUTION_FAILED";
+    return begun.finish(
+      rpcError(id, outcome.code, outcome.name, outcome.message, {
+        ...(outcome.category !== undefined
+          ? { category: outcome.category as ToolErrorCategory }
+          : {}),
+      }),
+      auditOutcome,
+      outcome.name,
+    );
+  }
+
+  /**
+   * `tasks/cancel`: abandon a working task. The status flips to
+   * `cancelled` immediately, the handler's abort signal fires (the
+   * same cooperative signal `notifications/cancelled` drives), a
+   * status notification is pushed when a sink is wired, and the
+   * original call's audit record finalizes as `TASK_CANCELLED`. A
+   * handler that finishes anyway has its result discarded and
+   * counted. Cancelling a terminal task is idempotent.
+   */
+  private cancelTask(id: JsonRpcId, params: unknown): string {
+    const begun = this.beginTaskMethod(id, "tasks/cancel", params);
+    if ("blocked" in begun) return begun.blocked;
+    const wasWorking = this.taskRuntimes.has(begun.taskId);
+    const view = this.taskRegistry.cancel(begun.taskId);
+    if (view === undefined || view === "expired") {
+      return this.taskLookupError(id, begun.taskId, view, begun.finish);
+    }
+    if (wasWorking && view.status === "cancelled") {
+      this.taskRuntimes.get(begun.taskId)?.controller.abort();
+      this.notifications.notifyTaskStatus(view);
+      this.finalizeTaskRuntime(begun.taskId, "TOOL_EXECUTION_FAILED", "TASK_CANCELLED");
+    }
+    return begun.finish(result(id, view), "SUCCESS");
+  }
+
+  /**
+   * `tasks/list`: page retained task handles, oldest first, with
+   * the shared cursor scheme. The fingerprint covers the views as
+   * they stand, so a status change between pages fails closed with
+   * `INVALID_CURSOR` instead of returning a shifted page.
+   */
+  private listTasks(id: JsonRpcId, params: unknown): string {
+    const { keyFingerprint, finish } = this.beginAudited(params, "MCP_TASK", "tasks/list", {});
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    if (blocked !== null) return blocked;
+    const page = this.parsePageParams(params);
+    if ("error" in page) {
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", page.error, { category: "INVALID_ARGUMENTS" }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
+    }
+    this.sweepExpiredTasks();
+    try {
+      const { items, nextCursor } = paginate("tasks/list", this.taskRegistry.list(), {
+        ...page,
+        maxPageSize: this.maxPageSize,
+      });
+      return finish(
+        result(id, { tasks: items, ...(nextCursor !== undefined ? { nextCursor } : {}) }),
+        "SUCCESS",
+      );
+    } catch (err) {
+      if (err instanceof InvalidCursorError) {
+        return finish(
+          rpcError(id, -32602, err.code, err.message, { category: "INVALID_ARGUMENTS" }),
+          "INVALID_ARGUMENTS",
+          err.code,
+        );
+      }
+      throw err;
+    }
+  }
+
+  /** Build the handler context for one call (synchronous or task-augmented). */
+  private toolContext(
+    id: JsonRpcId,
+    toolName: string,
+    progressToken: ProgressToken | undefined,
+    controller: AbortController,
+  ): ToolCallContext {
+    return {
+      requestId: id,
+      ...(progressToken !== undefined ? { progressToken } : {}),
+      reportProgress: (update) =>
+        progressToken === undefined
+          ? false
+          : this.notifications.notifyProgress(progressToken, update),
+      log: (level, data, logger) =>
+        this.notifications.notifyLog(level, logger ?? toolName, data),
+      isCancelled: () =>
+        controller.signal.aborted ||
+        (id !== null && this.requestTracker.isCancelled(id)),
+      signal: controller.signal,
+    };
+  }
+
+  /**
+   * Run one tool and return its payload (or a promise of it, for an
+   * async embedder handler under task-augmented execution). Throws
+   * `ParamError` / `EngineError` / `ClientCapabilityError` / coded
+   * errors for `mapToolError` to classify. With `allowAsync` false
+   * an async handler is refused before its body runs, and a
+   * promise-returning handler's promise is swallowed and refused —
+   * a synchronous call can never await it, and silently serializing
+   * a promise would fabricate an empty result.
+   */
+  private runTool(
+    name: string,
+    args: Record<string, unknown>,
+    context: ToolCallContext,
+    allowAsync: boolean,
+  ): unknown {
+    switch (name) {
+      case "task.create": {
+        checkKeys(args, ["title", "amountCents", "currency"]);
+        const currency = optString(args, "currency");
+        const task = this.engine.createTask({
+          title: reqString(args, "title"),
+          amountCents: reqInt(args, "amountCents"),
+          ...(currency !== undefined ? { currency } : {}),
+        });
+        // New task + settlement resources joined the registry.
+        this.notifications.notifyListChanged("resources");
+        return task;
+      }
+      case "task.advance": {
+        checkKeys(args, ["id", "event"]);
+        const event = reqString(args, "event");
+        if (!(TASK_EVENTS as string[]).includes(event)) {
+          throw new ParamError(`event must be one of: ${TASK_EVENTS.join(", ")}`);
+        }
+        const task = this.engine.advanceTask(
+          reqString(args, "id"),
+          event as (typeof TASK_EVENTS)[number],
+        );
+        this.notifications.notifyResourceUpdated(`task://${task.id}`);
+        this.notifications.notifyResourceUpdated(`settlement://${task.id}`);
+        return task;
+      }
+      case "task.get": {
+        checkKeys(args, ["id"]);
+        return this.engine.getTask(reqString(args, "id"));
+      }
+      case "escrow.quote": {
+        checkKeys(args, ["amountCents", "feeBps", "currency"]);
+        const feeBps = optInt(args, "feeBps");
+        const currency = optString(args, "currency");
+        return this.engine.quoteEscrow({
+          amountCents: reqInt(args, "amountCents"),
+          ...(feeBps !== undefined ? { feeBps } : {}),
+          ...(currency !== undefined ? { currency } : {}),
+        });
+      }
+      case "workspace.readText": {
+        checkKeys(args, ["path", "maxBytes"]);
+        const maxBytes = optInt(args, "maxBytes") ?? WORKSPACE_READ_MAX_BYTES;
+        if (maxBytes < 1 || maxBytes > WORKSPACE_READ_MAX_BYTES) {
+          throw new ParamError(`maxBytes must be between 1 and ${WORKSPACE_READ_MAX_BYTES}`);
+        }
+        const roots = this.rootsCache ?? [];
+        // Lexical scope first, then realpath scope so a symlink
+        // inside a root cannot point the read outside it.
+        const scoped = resolveWithinRoots(reqString(args, "path"), roots);
+        let real: string;
+        try {
+          real = realpathSync(scoped);
+        } catch {
+          throw new ClientCapabilityError("WORKSPACE_FILE_NOT_FOUND", `no such file: ${args.path as string}`);
+        }
+        const realRoots = roots.map((r) => {
+          try {
+            return { ...r, path: realpathSync(r.path) };
+          } catch {
+            return r;
+          }
+        });
+        resolveWithinRoots(real, realRoots);
+        const stat = statSync(real);
+        if (!stat.isFile()) {
+          throw new ClientCapabilityError("WORKSPACE_NOT_A_FILE", `not a regular file: ${args.path as string}`);
+        }
+        if (stat.size > maxBytes) {
+          throw new ClientCapabilityError(
+            "WORKSPACE_FILE_TOO_LARGE",
+            `file is ${stat.size} bytes, over the ${maxBytes}-byte read cap`,
+          );
+        }
+        const text = readFileSync(real, "utf8");
+        return { path: real, bytes: stat.size, text };
+      }
+      case "settlement.status": {
+        checkKeys(args, ["taskId"]);
+        return this.engine.settlementStatus(reqString(args, "taskId"));
+      }
+      default: {
+        const handler = this.customTools.get(name);
+        if (handler === undefined) {
+          const err = new Error(`unknown tool: ${name}`) as Error & { code: string };
+          err.code = "UNKNOWN_TOOL";
+          throw err;
+        }
+        if (!allowAsync && handler.constructor.name === "AsyncFunction") {
+          const err = new Error(
+            `tool ${name} is async and requires task-augmented execution (params.task)`,
+          ) as Error & { code: string };
+          err.code = "ASYNC_TOOL_REQUIRES_TASK";
+          throw err;
+        }
+        const value = handler(args, context);
+        if (
+          !allowAsync &&
+          typeof value === "object" &&
+          value !== null &&
+          typeof (value as { then?: unknown }).then === "function"
+        ) {
+          (value as Promise<unknown>).catch(() => {});
+          const err = new Error(
+            `tool ${name} returned a promise and requires task-augmented execution (params.task)`,
+          ) as Error & { code: string };
+          err.code = "ASYNC_TOOL_REQUIRES_TASK";
+          throw err;
+        }
+        return value;
+      }
+    }
+  }
+
+  /**
+   * Classify a tool failure into its audit outcome, named code,
+   * wire outcome (tool result or JSON-RPC error), and structured
+   * log record (tool name and error code only — never arguments,
+   * which may carry secrets or user input).
+   */
+  private mapToolError(
+    err: unknown,
+    toolName: string,
+  ): {
+    auditOutcome: ToolCallOutcome;
+    errorCode: string;
+    outcome: TaskOutcome;
+    log?: { level: LogLevel; code: string };
+  } {
+    if (err instanceof ParamError) {
+      return {
+        auditOutcome: "INVALID_ARGUMENTS",
+        errorCode: "INVALID_PARAMS",
+        outcome: {
+          kind: "error",
+          code: -32602,
+          name: "INVALID_PARAMS",
+          message: err.message,
+          category: "INVALID_ARGUMENTS",
+        },
+        log: { level: "warning", code: "INVALID_PARAMS" },
+      };
+    }
+    const coded = err instanceof Error ? (err as unknown as { code?: unknown }).code : undefined;
+    if (err instanceof Error && coded === "UNKNOWN_TOOL") {
+      return {
+        auditOutcome: "UNKNOWN_TOOL",
+        errorCode: "UNKNOWN_TOOL",
+        outcome: {
+          kind: "error",
+          code: -32002,
+          name: "UNKNOWN_TOOL",
+          message: err.message,
+          category: "UNKNOWN_TOOL",
+        },
+      };
+    }
+    if (err instanceof EngineError || err instanceof ClientCapabilityError) {
+      return {
+        auditOutcome: "TOOL_EXECUTION_FAILED",
+        errorCode: err.code,
+        outcome: { kind: "result", value: toolError(err.code, err.message) },
+        log: { level: "error", code: err.code },
+      };
+    }
+    if (err instanceof Error && typeof coded === "string" && coded !== "") {
+      return {
+        auditOutcome: "TOOL_EXECUTION_FAILED",
+        errorCode: coded,
+        outcome: { kind: "result", value: toolError(coded, err.message) },
+        log: { level: "error", code: coded },
+      };
+    }
+    const message = err instanceof Error ? err.message : "internal error";
+    return {
+      auditOutcome: "TOOL_EXECUTION_FAILED",
+      errorCode: "INTERNAL_ERROR",
+      outcome: {
+        kind: "error",
+        code: -32603,
+        name: "INTERNAL_ERROR",
+        message,
+        category: "TOOL_EXECUTION_FAILED",
+      },
+      log: { level: "error", code: "INTERNAL_ERROR" },
+    };
+  }
+
+  /** Emit the structured failure log for a mapped tool error, when it has one. */
+  private logToolFailure(toolName: string, mapped: ReturnType<McpServer["mapToolError"]>): void {
+    if (mapped.log === undefined) return;
+    this.notifications.notifyLog(mapped.log.level, "tools/call", {
+      event: "tool_execution_failed",
+      tool: toolName,
+      code: mapped.log.code,
+    });
+  }
+
+  /** Render a mapped failure outcome as this request's response line. */
+  private failureResponse(id: JsonRpcId, outcome: TaskOutcome): string {
+    if (outcome.kind === "result") return result(id, outcome.value);
+    return rpcError(id, outcome.code, outcome.name, outcome.message, {
+      ...(outcome.category !== undefined
+        ? { category: outcome.category as ToolErrorCategory }
+        : {}),
+    });
+  }
+
+  /**
+   * Settle a task whose handler produced a value. Expiry is
+   * enforced first, so a result landing past the ttl is discarded
+   * (and counted) instead of resurrecting the task; a result
+   * landing after cancellation is discarded the same way.
+   */
+  private settleTaskSuccess(
+    taskId: string,
+    toolName: string,
+    isBuiltIn: boolean,
+    progressToken: ProgressToken | undefined,
+    value: unknown,
+  ): void {
+    this.sweepExpiredTasks();
+    const settled = this.taskRegistry.settle(taskId, "completed", {
+      kind: "result",
+      value: toolSuccess(value),
+    });
+    if (settled === undefined) return; // cancelled/expired: discarded + counted
+    if (progressToken !== undefined && isBuiltIn) {
+      this.notifications.notifyProgress(progressToken, {
+        progress: 2,
+        total: 2,
+        message: `completed ${toolName}`,
+      });
+    }
+    this.notifications.notifyTaskStatus(settled);
+    this.finalizeTaskRuntime(taskId, "SUCCESS");
+  }
+
+  /** Settle a task whose handler threw; the failure outcome is stored for replay. */
+  private settleTaskFailure(taskId: string, toolName: string, err: unknown): void {
+    this.sweepExpiredTasks();
+    const mapped = this.mapToolError(err, toolName);
+    const message = err instanceof Error ? err.message : "internal error";
+    const settled = this.taskRegistry.settle(taskId, "failed", mapped.outcome, message);
+    if (settled === undefined) return; // cancelled/expired: discarded + counted
+    this.logToolFailure(toolName, mapped);
+    this.notifications.notifyTaskStatus(settled);
+    this.finalizeTaskRuntime(taskId, mapped.auditOutcome, mapped.errorCode);
+  }
+
   private callTool(id: JsonRpcId, params: unknown): string {
     const toolName =
       isRecord(params) && typeof params.name === "string" ? params.name : "(missing)";
@@ -1786,26 +2475,115 @@ export class McpServer {
         "INVALID_PARAMS",
       );
     }
+    const augmentation = parseTaskAugmentation(params);
+    if ("error" in augmentation) {
+      return finish(
+        rpcError(id, -32602, "INVALID_PARAMS", augmentation.error, {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        "INVALID_PARAMS",
+      );
+    }
     const progressToken = progress.token;
     const isBuiltIn = TOOLS.some((tool) => tool.name === params.name);
+    const definition = this.tools.find((tool) => tool.name === params.name);
+    const taskSupport: TaskSupport = definition?.execution?.taskSupport ?? "forbidden";
+
+    if (augmentation.task !== undefined) {
+      // Task-augmented execution: validate the declaration before
+      // creating anything, so a refused call leaves no handle.
+      if (definition === undefined) {
+        return finish(
+          rpcError(id, -32002, "UNKNOWN_TOOL", `unknown tool: ${params.name}`, {
+            category: "UNKNOWN_TOOL",
+          }),
+          "UNKNOWN_TOOL",
+          "UNKNOWN_TOOL",
+        );
+      }
+      if (taskSupport === "forbidden") {
+        return finish(
+          rpcError(
+            id,
+            -32602,
+            "TASK_NOT_SUPPORTED",
+            `tool ${params.name} does not support task-augmented execution (execution.taskSupport is forbidden)`,
+            { category: "INVALID_ARGUMENTS" },
+          ),
+          "INVALID_ARGUMENTS",
+          "TASK_NOT_SUPPORTED",
+        );
+      }
+      this.sweepExpiredTasks();
+      let task: McpTask;
+      try {
+        task = this.taskRegistry.create(params.name, augmentation.task.ttl);
+      } catch (err) {
+        if (err instanceof TaskRegistryFullError) {
+          return finish(
+            rpcError(id, TASK_REGISTRY_FULL_CODE, err.code, err.message, {
+              category: "TOOL_EXECUTION_FAILED",
+            }),
+            "TOOL_EXECUTION_FAILED",
+            err.code,
+          );
+        }
+        throw err;
+      }
+      const controller = new AbortController();
+      this.taskRuntimes.set(task.taskId, {
+        controller,
+        finish,
+        ...(progressToken !== undefined ? { progressToken } : {}),
+        finalized: false,
+      });
+      const context = this.toolContext(id, toolName, progressToken, controller);
+      // Built-in tools report executing/completed stages on a 0..2
+      // scale; for a task the completed stage lands at settle time,
+      // and the progress token stays live for the task's whole life.
+      if (progressToken !== undefined && isBuiltIn) {
+        this.notifications.notifyProgress(progressToken, {
+          progress: 1,
+          total: 2,
+          message: `executing ${params.name}`,
+        });
+      }
+      const name = params.name;
+      void Promise.resolve()
+        .then(() => this.runTool(name, args, context, true))
+        .then(
+          (value) => this.settleTaskSuccess(task.taskId, name, isBuiltIn, progressToken, value),
+          (err: unknown) => this.settleTaskFailure(task.taskId, name, err),
+        );
+      // The audit record is appended when the task settles, is
+      // cancelled, or expires — not here, where the outcome is
+      // not yet known.
+      return result(id, { task });
+    }
+
+    if (definition !== undefined && taskSupport === "required") {
+      return finish(
+        rpcError(
+          id,
+          -32602,
+          "TASK_REQUIRED",
+          `tool ${params.name} requires task-augmented execution (params.task)`,
+          { category: "INVALID_ARGUMENTS" },
+        ),
+        "INVALID_ARGUMENTS",
+        "TASK_REQUIRED",
+      );
+    }
+
+    const controller = new AbortController();
+    const abortKey = id !== null ? `${typeof id}:${String(id)}` : undefined;
+    if (abortKey !== undefined) this.requestAbortControllers.set(abortKey, controller);
+    const context = this.toolContext(id, toolName, progressToken, controller);
     // Built-in tools report executing/completed stages on a 0..2
     // scale (0 is the elicitation wait in handleLineAsync, when it
     // happens). Custom handlers own their scale through the call
     // context, so the server sends no stages for them.
-    const finishWithProgress = (
-      response: string,
-      outcome: ToolCallOutcome,
-      errorCode?: string,
-    ): string => {
-      if (progressToken !== undefined && isBuiltIn && outcome === "SUCCESS") {
-        this.notifications.notifyProgress(progressToken, {
-          progress: 2,
-          total: 2,
-          message: `completed ${params.name}`,
-        });
-      }
-      return finish(response, outcome, errorCode);
-    };
     if (progressToken !== undefined && isBuiltIn) {
       this.notifications.notifyProgress(progressToken, {
         progress: 1,
@@ -1814,156 +2592,21 @@ export class McpServer {
       });
     }
     try {
-      switch (params.name) {
-        case "task.create": {
-          checkKeys(args, ["title", "amountCents", "currency"]);
-          const currency = optString(args, "currency");
-          const task = this.engine.createTask({
-            title: reqString(args, "title"),
-            amountCents: reqInt(args, "amountCents"),
-            ...(currency !== undefined ? { currency } : {}),
-          });
-          // New task + settlement resources joined the registry.
-          this.notifications.notifyListChanged("resources");
-          return finishWithProgress(result(id, toolSuccess(task)), "SUCCESS");
-        }
-        case "task.advance": {
-          checkKeys(args, ["id", "event"]);
-          const event = reqString(args, "event");
-          if (!(TASK_EVENTS as string[]).includes(event)) {
-            throw new ParamError(`event must be one of: ${TASK_EVENTS.join(", ")}`);
-          }
-          const task = this.engine.advanceTask(
-            reqString(args, "id"),
-            event as (typeof TASK_EVENTS)[number],
-          );
-          this.notifications.notifyResourceUpdated(`task://${task.id}`);
-          this.notifications.notifyResourceUpdated(`settlement://${task.id}`);
-          return finishWithProgress(result(id, toolSuccess(task)), "SUCCESS");
-        }
-        case "task.get": {
-          checkKeys(args, ["id"]);
-          return finishWithProgress(result(id, toolSuccess(this.engine.getTask(reqString(args, "id")))), "SUCCESS");
-        }
-        case "escrow.quote": {
-          checkKeys(args, ["amountCents", "feeBps", "currency"]);
-          const feeBps = optInt(args, "feeBps");
-          const currency = optString(args, "currency");
-          const quote = this.engine.quoteEscrow({
-            amountCents: reqInt(args, "amountCents"),
-            ...(feeBps !== undefined ? { feeBps } : {}),
-            ...(currency !== undefined ? { currency } : {}),
-          });
-          return finishWithProgress(result(id, toolSuccess(quote)), "SUCCESS");
-        }
-        case "workspace.readText": {
-          checkKeys(args, ["path", "maxBytes"]);
-          const maxBytes = optInt(args, "maxBytes") ?? WORKSPACE_READ_MAX_BYTES;
-          if (maxBytes < 1 || maxBytes > WORKSPACE_READ_MAX_BYTES) {
-            throw new ParamError(`maxBytes must be between 1 and ${WORKSPACE_READ_MAX_BYTES}`);
-          }
-          const roots = this.rootsCache ?? [];
-          // Lexical scope first, then realpath scope so a symlink
-          // inside a root cannot point the read outside it.
-          const scoped = resolveWithinRoots(reqString(args, "path"), roots);
-          let real: string;
-          try {
-            real = realpathSync(scoped);
-          } catch {
-            throw new ClientCapabilityError("WORKSPACE_FILE_NOT_FOUND", `no such file: ${args.path as string}`);
-          }
-          const realRoots = roots.map((r) => {
-            try {
-              return { ...r, path: realpathSync(r.path) };
-            } catch {
-              return r;
-            }
-          });
-          resolveWithinRoots(real, realRoots);
-          const stat = statSync(real);
-          if (!stat.isFile()) {
-            throw new ClientCapabilityError("WORKSPACE_NOT_A_FILE", `not a regular file: ${args.path as string}`);
-          }
-          if (stat.size > maxBytes) {
-            throw new ClientCapabilityError(
-              "WORKSPACE_FILE_TOO_LARGE",
-              `file is ${stat.size} bytes, over the ${maxBytes}-byte read cap`,
-            );
-          }
-          const text = readFileSync(real, "utf8");
-          return finishWithProgress(
-            result(id, toolSuccess({ path: real, bytes: stat.size, text })),
-            "SUCCESS",
-          );
-        }
-        case "settlement.status": {
-          checkKeys(args, ["taskId"]);
-          return finishWithProgress(
-            result(id, toolSuccess(this.engine.settlementStatus(reqString(args, "taskId")))),
-            "SUCCESS",
-          );
-        }
-        default: {
-          const handler = this.customTools.get(params.name);
-          if (handler === undefined) {
-            return finishWithProgress(
-              rpcError(id, -32002, "UNKNOWN_TOOL", `unknown tool: ${params.name}`, {
-                category: "UNKNOWN_TOOL",
-              }),
-              "UNKNOWN_TOOL",
-              "UNKNOWN_TOOL",
-            );
-          }
-          const context: ToolCallContext = {
-            requestId: id,
-            ...(progressToken !== undefined ? { progressToken } : {}),
-            reportProgress: (update) =>
-              progressToken === undefined
-                ? false
-                : this.notifications.notifyProgress(progressToken, update),
-            log: (level, data, logger) =>
-              this.notifications.notifyLog(level, logger ?? toolName, data),
-            isCancelled: () => id !== null && this.requestTracker.isCancelled(id),
-          };
-          return finishWithProgress(result(id, toolSuccess(handler(args, context))), "SUCCESS");
-        }
-      }
-    } catch (err) {
-      // Structured failure log: tool name and error code only,
-      // never arguments (they may carry secrets or user input).
-      const logFailure = (level: LogLevel, code: string): void => {
-        this.notifications.notifyLog(level, "tools/call", {
-          event: "tool_execution_failed",
-          tool: params.name,
-          code,
+      const value = this.runTool(params.name, args, context, false);
+      if (progressToken !== undefined && isBuiltIn) {
+        this.notifications.notifyProgress(progressToken, {
+          progress: 2,
+          total: 2,
+          message: `completed ${params.name}`,
         });
-      };
-      if (err instanceof ParamError) {
-        logFailure("warning", "INVALID_PARAMS");
-        return finishWithProgress(
-          rpcError(id, -32602, "INVALID_PARAMS", err.message, { category: "INVALID_ARGUMENTS" }),
-          "INVALID_ARGUMENTS",
-          "INVALID_PARAMS",
-        );
       }
-      if (err instanceof EngineError || err instanceof ClientCapabilityError) {
-        logFailure("error", err.code);
-        return finishWithProgress(result(id, toolError(err.code, err.message)), "TOOL_EXECUTION_FAILED", err.code);
-      }
-      const coded = err instanceof Error ? (err as unknown as { code?: unknown }).code : undefined;
-      if (err instanceof Error && typeof coded === "string" && coded !== "") {
-        const code = coded;
-        logFailure("error", code);
-        return finishWithProgress(result(id, toolError(code, err.message)), "TOOL_EXECUTION_FAILED", code);
-      }
-      logFailure("error", "INTERNAL_ERROR");
-      const message = err instanceof Error ? err.message : "internal error";
-      return finishWithProgress(
-        rpcError(id, -32603, "INTERNAL_ERROR", message, { category: "TOOL_EXECUTION_FAILED" }),
-        "TOOL_EXECUTION_FAILED",
-        "INTERNAL_ERROR",
-      );
+      return finish(result(id, toolSuccess(value)), "SUCCESS");
+    } catch (err) {
+      const mapped = this.mapToolError(err, toolName);
+      this.logToolFailure(toolName, mapped);
+      return finish(this.failureResponse(id, mapped.outcome), mapped.auditOutcome, mapped.errorCode);
     } finally {
+      if (abortKey !== undefined) this.requestAbortControllers.delete(abortKey);
       if (progressToken !== undefined) this.notifications.finishProgress(progressToken);
     }
   }

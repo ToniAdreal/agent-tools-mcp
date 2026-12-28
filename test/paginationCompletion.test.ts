@@ -211,6 +211,7 @@ test("initialize declares completions and the method answers (capability consist
     "completions",
     "prompts",
     "resources",
+    "tasks",
     "tools",
   ]);
   assert.deepEqual(capabilities.completions, {});
