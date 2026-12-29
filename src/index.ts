@@ -86,6 +86,21 @@ export type {
   TaskStats,
   TaskSupport,
 } from "./tasks.js";
+export {
+  OUTPUT_SCHEMA_MAX_DEPTH,
+  OUTPUT_SCHEMA_MAX_NODES,
+  OUTPUT_SCHEMA_MAX_VIOLATIONS,
+  OUTPUT_VALUE_MAX_DEPTH,
+  OutputSchemaError,
+  OutputSchemaViolationError,
+  validateOutputSchema,
+  validateStructuredContent,
+} from "./output-schema.js";
+export type {
+  OutputSchema,
+  OutputSchemaViolation,
+  OutputValidationResult,
+} from "./output-schema.js";
 export { NotificationHub } from "./notifications.js";
 export type {
   ListChangedSurface,

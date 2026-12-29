@@ -93,6 +93,19 @@
  * every `tasks/*` call is guarded and audited under `MCP_TASK`.
  * Tasks are in-process state and die with the process.
  *
+ * Tool output schemas (see `output-schema.ts`): every built-in tool
+ * declares an `outputSchema` in `tools/list`, embedder tools may
+ * declare one at registration, and a successful payload is validated
+ * against it before it reaches the wire (synchronous and
+ * task-augmented calls alike). A payload that drifts from the
+ * declared shape fails closed as an `OUTPUT_SCHEMA_VIOLATION` tool
+ * error naming the violating paths and rules — never the values —
+ * and the invalid payload is not sent. Schemas are validated at
+ * registration (unsupported JSON Schema keywords are refused rather
+ * than silently unenforced) and stored as deep copies. Tools without
+ * an `outputSchema` keep the previous unchecked behaviour, and error
+ * results (`isError: true`) are exempt: the schema describes success.
+ *
  * `completion/complete` prefix-completes prompt arguments and resource
  * template variables from declared candidate sets and existing
  * resource URI segments, capped with a `hasMore` flag.
@@ -195,6 +208,12 @@ import {
 } from "./notifications.js";
 import { parseSetLevelParams, type LogLevel } from "./logging.js";
 import {
+  OutputSchemaViolationError,
+  validateOutputSchema,
+  validateStructuredContent,
+  type OutputSchema,
+} from "./output-schema.js";
+import {
   TaskRegistry,
   TaskRegistryFullError,
   parseTaskAugmentation,
@@ -244,6 +263,15 @@ export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /**
+   * JSON Schema (object-typed) describing the `structuredContent` a
+   * successful call returns, advertised in `tools/list` and enforced
+   * server-side before the result reaches the wire: a non-conforming
+   * payload fails closed as `OUTPUT_SCHEMA_VIOLATION` and is not
+   * sent. Validated at registration; unsupported keywords are
+   * refused. Omit for the previous unchecked behaviour.
+   */
+  outputSchema?: OutputSchema;
   /**
    * Long-running-task support declaration (MCP `execution.taskSupport`):
    * `optional` tools may run synchronously or as a task, `required`
@@ -317,11 +345,43 @@ export type CustomToolHandler = (
  */
 export type CustomPromptRenderer = (args: Record<string, string>) => string;
 
+const TASK_STATES = ["DRAFT", "OPEN", "IN_PROGRESS", "IN_REVIEW", "APPROVED", "PAID", "CANCELLED"];
+
+/** Declared shape of every task payload the built-in tools return. */
+const TASK_OUTPUT_SCHEMA: OutputSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string", pattern: "^task-[0-9]+$" },
+    title: { type: "string", minLength: 1 },
+    state: { type: "string", enum: TASK_STATES },
+    amountCents: { type: "integer", minimum: 0 },
+    currency: { type: "string", pattern: "^[A-Z]{3}$" },
+    history: {
+      type: "array",
+      minItems: 1,
+      items: {
+        type: "object",
+        properties: {
+          seq: { type: "integer", minimum: 1 },
+          event: { type: "string", enum: ["create", ...TASK_EVENTS] },
+          from: { type: ["string", "null"], enum: [...TASK_STATES, null] },
+          to: { type: "string", enum: TASK_STATES },
+        },
+        required: ["seq", "event", "from", "to"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["id", "title", "state", "amountCents", "currency", "history"],
+  additionalProperties: false,
+};
+
 export const TOOLS: ToolDefinition[] = [
   {
     name: "task.create",
     description: "Create a task in DRAFT state with an integer-cent amount.",
     execution: { taskSupport: "optional" },
+    outputSchema: TASK_OUTPUT_SCHEMA,
     inputSchema: {
       type: "object",
       properties: {
@@ -338,6 +398,7 @@ export const TOOLS: ToolDefinition[] = [
     description:
       "Advance a task with a lifecycle event: publish, start, submit, approve, pay, or cancel.",
     execution: { taskSupport: "optional" },
+    outputSchema: TASK_OUTPUT_SCHEMA,
     inputSchema: {
       type: "object",
       properties: {
@@ -352,6 +413,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "task.get",
     description: "Fetch a task by id, including its lifecycle history.",
     execution: { taskSupport: "optional" },
+    outputSchema: TASK_OUTPUT_SCHEMA,
     inputSchema: {
       type: "object",
       properties: { id: { type: "string" } },
@@ -364,6 +426,18 @@ export const TOOLS: ToolDefinition[] = [
     description:
       "Quote an escrow deposit: fee in basis points (default 250) rounded up to the next cent, charged on top of the amount.",
     execution: { taskSupport: "optional" },
+    outputSchema: {
+      type: "object",
+      properties: {
+        amountCents: { type: "integer", minimum: 0 },
+        feeBps: { type: "integer", minimum: 0, maximum: 10000 },
+        feeCents: { type: "integer", minimum: 0 },
+        totalCents: { type: "integer", minimum: 0 },
+        currency: { type: "string", pattern: "^[A-Z]{3}$" },
+      },
+      required: ["amountCents", "feeBps", "feeCents", "totalCents", "currency"],
+      additionalProperties: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -380,6 +454,16 @@ export const TOOLS: ToolDefinition[] = [
     description:
       "Read a UTF-8 text file inside a client-declared workspace root (roots/list). Paths resolving outside every root, including via symlinks, are refused. Requires the client to have declared the roots capability and the server to have fetched roots.",
     execution: { taskSupport: "optional" },
+    outputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", minLength: 1 },
+        bytes: { type: "integer", minimum: 0, maximum: WORKSPACE_READ_MAX_BYTES },
+        text: { type: "string" },
+      },
+      required: ["path", "bytes", "text"],
+      additionalProperties: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -394,6 +478,18 @@ export const TOOLS: ToolDefinition[] = [
     name: "settlement.status",
     description: "Report the settlement state derived from a task's lifecycle state.",
     execution: { taskSupport: "optional" },
+    outputSchema: {
+      type: "object",
+      properties: {
+        taskId: { type: "string", pattern: "^task-[0-9]+$" },
+        taskState: { type: "string", enum: TASK_STATES },
+        settlement: { type: "string", enum: ["not_payable", "payable", "settled", "cancelled"] },
+        amountCents: { type: "integer", minimum: 0 },
+        currency: { type: "string", pattern: "^[A-Z]{3}$" },
+      },
+      required: ["taskId", "taskState", "settlement", "amountCents", "currency"],
+      additionalProperties: false,
+    },
     inputSchema: {
       type: "object",
       properties: { taskId: { type: "string" } },
@@ -441,10 +537,22 @@ function toolSuccess(payload: unknown): unknown {
   };
 }
 
-function toolError(code: string, message: string): unknown {
+function toolError(
+  code: string,
+  message: string,
+  extra: { violations?: unknown; truncated?: boolean } = {},
+): unknown {
   return {
     content: [{ type: "text", text: `${code}: ${message}` }],
-    structuredContent: { error: { code, message, category: "TOOL_EXECUTION_FAILED" } },
+    structuredContent: {
+      error: {
+        code,
+        message,
+        category: "TOOL_EXECUTION_FAILED",
+        ...(extra.violations !== undefined ? { violations: extra.violations } : {}),
+        ...(extra.truncated !== undefined ? { truncated: extra.truncated } : {}),
+      },
+    },
     isError: true,
   };
 }
@@ -729,6 +837,13 @@ export class McpServer {
     if (!isRecord(definition.inputSchema)) {
       throw new Error(`tool ${definition.name} requires an inputSchema object`);
     }
+    // Fail closed on a malformed outputSchema at registration, and
+    // store the validated deep copy so later caller mutation cannot
+    // weaken enforcement.
+    const outputSchema =
+      definition.outputSchema === undefined
+        ? undefined
+        : validateOutputSchema(definition.outputSchema, definition.name);
     if (typeof handler !== "function") {
       throw new Error(`tool ${definition.name} requires a handler function`);
     }
@@ -753,6 +868,7 @@ export class McpServer {
     }
     this.tools.push({
       ...definition,
+      ...(outputSchema !== undefined ? { outputSchema } : {}),
       ...(definition.execution !== undefined
         ? { execution: { ...definition.execution } }
         : {}),
@@ -2299,6 +2415,19 @@ export class McpServer {
   }
 
   /**
+   * Enforce the tool's declared `outputSchema` on a successful
+   * payload. Throws `OutputSchemaViolationError` (mapped to an
+   * `OUTPUT_SCHEMA_VIOLATION` tool error) so the non-conforming
+   * payload never reaches the wire. No schema, no check.
+   */
+  private assertOutputConforms(toolName: string, value: unknown): void {
+    const definition = this.tools.find((tool) => tool.name === toolName);
+    if (definition?.outputSchema === undefined) return;
+    const result = validateStructuredContent(definition.outputSchema, value);
+    if (!result.valid) throw new OutputSchemaViolationError(toolName, result);
+  }
+
+  /**
    * Classify a tool failure into its audit outcome, named code,
    * wire outcome (tool result or JSON-RPC error), and structured
    * log record (tool name and error code only — never arguments,
@@ -2339,6 +2468,20 @@ export class McpServer {
           message: err.message,
           category: "UNKNOWN_TOOL",
         },
+      };
+    }
+    if (err instanceof OutputSchemaViolationError) {
+      return {
+        auditOutcome: "TOOL_EXECUTION_FAILED",
+        errorCode: err.code,
+        outcome: {
+          kind: "result",
+          value: toolError(err.code, err.message, {
+            violations: err.violations,
+            truncated: err.truncated,
+          }),
+        },
+        log: { level: "error", code: err.code },
       };
     }
     if (err instanceof EngineError || err instanceof ClientCapabilityError) {
@@ -2405,6 +2548,12 @@ export class McpServer {
     progressToken: ProgressToken | undefined,
     value: unknown,
   ): void {
+    try {
+      this.assertOutputConforms(toolName, value);
+    } catch (err) {
+      this.settleTaskFailure(taskId, toolName, err);
+      return;
+    }
     this.sweepExpiredTasks();
     const settled = this.taskRegistry.settle(taskId, "completed", {
       kind: "result",
@@ -2593,6 +2742,7 @@ export class McpServer {
     }
     try {
       const value = this.runTool(params.name, args, context, false);
+      this.assertOutputConforms(params.name, value);
       if (progressToken !== undefined && isBuiltIn) {
         this.notifications.notifyProgress(progressToken, {
           progress: 2,

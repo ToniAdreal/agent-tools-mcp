@@ -8,7 +8,8 @@
  * workspace.readText -> sampling/createMessage -> progress token
  * on a tool call -> logging/setLevel + a failing tool call (error
  * log) -> a cancellation for an unknown id (ignored, counted) ->
- * a task-augmented tool call (handle, poll, result).
+ * a task-augmented tool call (handle, poll, result) -> an embedder
+ * tool drifting from its declared outputSchema (refused).
  * The demo client
  * declares all three client
  * capabilities, answers the server-initiated requests in-process,
@@ -317,6 +318,33 @@ send("tasks/result replays the stored outcome", {
   params: { taskId: mcpTask.taskId, apiKey: "demo-key" },
 });
 console.log(`\n> task stats ${JSON.stringify(server.taskStats())}`);
+
+// Output schemas: an embedder tool declares the structuredContent
+// shape it promises; a handler that drifts (float cents here) fails
+// closed as OUTPUT_SCHEMA_VIOLATION and the payload is not sent.
+server.registerTool(
+  {
+    name: "quote.fee",
+    description: "Demo fee quote with a declared outputSchema",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    outputSchema: {
+      type: "object",
+      properties: {
+        feeCents: { type: "integer", minimum: 0 },
+        currency: { type: "string", pattern: "^[A-Z]{3}$" },
+      },
+      required: ["feeCents", "currency"],
+      additionalProperties: false,
+    },
+  },
+  () => ({ feeCents: 2.5, currency: "USD" }),
+);
+send("quote.fee (drifts from its outputSchema, refused)", {
+  jsonrpc: "2.0",
+  id: 26,
+  method: "tools/call",
+  params: { name: "quote.fee", apiKey: "demo-key", arguments: {} },
+});
 
 console.log("\n> audit log (NDJSON export; key fingerprints only, never the key)");
 process.stdout.write(server.exportAuditNdjson());
