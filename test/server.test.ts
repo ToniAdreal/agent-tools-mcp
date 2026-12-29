@@ -56,7 +56,7 @@ test("initialize returns protocol version, capabilities and serverInfo", () => {
     completions: {},
     tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } } },
   });
-  assert.deepEqual(resp.result?.serverInfo, { name: "agent-tools-mcp", version: "0.7.0" });
+  assert.deepEqual(resp.result?.serverInfo, { name: "agent-tools-mcp", version: "0.8.0" });
 });
 
 test("string ids are echoed verbatim", () => {

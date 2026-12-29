@@ -100,6 +100,21 @@ export interface ToolCallAuditRecord {
   /** `sha256:<hex>` of the canonical JSON arguments. Never the values. */
   argsHash: string;
   outcome: ToolCallOutcome;
+  /** How the caller authenticated, when the surface checked auth. */
+  authMethod?: "api-key" | "oauth-bearer";
+  /**
+   * OAuth principal (`sub`) for bearer-authenticated attempts. The
+   * token itself is never recorded, in any form.
+   */
+  principal?: string;
+  /** Scopes granted to the bearer token, when it was genuine. */
+  scopes?: string[];
+  /**
+   * Per-tool scope verdict for bearer calls: `granted` when the
+   * token carried every required scope, `insufficient` when it did
+   * not and the tool never ran.
+   */
+  scopeDecision?: "granted" | "insufficient";
   /** Wall-clock duration of the call in milliseconds (>= 0). */
   durationMs: number;
   /** Named wire/domain error code; present only on failure. */
@@ -171,7 +186,7 @@ export class AuditLog {
 
   /** Defensive copies, oldest first. */
   entries(): ToolCallAuditRecord[] {
-    return this.records.map((r) => ({ ...r }));
+    return this.records.map((r) => ({ ...r, ...(r.scopes !== undefined ? { scopes: [...r.scopes] } : {}) }));
   }
 
   /** Defensive copies of the most recent `limit` records, oldest first. */
@@ -179,7 +194,7 @@ export class AuditLog {
     if (!Number.isInteger(limit) || limit < 1) {
       throw new Error(`recent limit must be a positive integer, got ${String(limit)}`);
     }
-    return this.records.slice(-limit).map((r) => ({ ...r }));
+    return this.records.slice(-limit).map((r) => ({ ...r, ...(r.scopes !== undefined ? { scopes: [...r.scopes] } : {}) }));
   }
 
   get size(): number {

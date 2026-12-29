@@ -21,6 +21,7 @@ import { McpServer } from "./server.js";
 
 export {
   COMPLETION_MAX_VALUES,
+  INSUFFICIENT_SCOPE_CODE,
   LOGGING_UNAVAILABLE_CODE,
   TASK_CANCELLED_CODE,
   TASK_EXPIRED_CODE,
@@ -39,9 +40,23 @@ export {
 export type {
   CustomPromptRenderer,
   CustomToolHandler,
+  RequestAuthContext,
   ToolCallContext,
   ToolDefinition,
 } from "./server.js";
+export {
+  OAUTH_SCOPE_PATTERN,
+  OAuthConfigError,
+  OAuthResourceServer,
+  validateScopes,
+} from "./oauth.js";
+export type {
+  OAuthDecision,
+  OAuthErrorCode,
+  OAuthResourceServerOptions,
+  OAuthTokenClaims,
+  ProtectedResourceMetadata,
+} from "./oauth.js";
 export {
   CANCELLATION_REASON_MAX_LENGTH,
   PROGRESS_MESSAGE_MAX_LENGTH,

@@ -9,7 +9,9 @@
  * on a tool call -> logging/setLevel + a failing tool call (error
  * log) -> a cancellation for an unknown id (ignored, counted) ->
  * a task-augmented tool call (handle, poll, result) -> an embedder
- * tool drifting from its declared outputSchema (refused).
+ * tool drifting from its declared outputSchema (refused) -> OAuth
+ * bearer authorization on a second, OAuth-configured instance
+ * (metadata, 401 challenge, insufficient scope, scoped call).
  * The demo client
  * declares all three client
  * capabilities, answers the server-initiated requests in-process,
@@ -345,6 +347,54 @@ send("quote.fee (drifts from its outputSchema, refused)", {
   method: "tools/call",
   params: { name: "quote.fee", apiKey: "demo-key", arguments: {} },
 });
+
+// OAuth bearer authorization: a second instance configured as an
+// OAuth resource server. The embedder's validateToken callback
+// stands in for JWT verification / introspection against a real IdP.
+const oauthServer = new McpServer({
+  oauth: {
+    resource: "https://mcp.example.com/mcp",
+    authorizationServers: ["https://auth.example.com"],
+    scopesSupported: ["task:read", "task:write", "escrow:quote", "workspace:read"],
+    validateToken: (token) =>
+      token === "demo-read-token"
+        ? {
+            principal: "demo-agent",
+            audience: "https://mcp.example.com/mcp",
+            expiresAtMs: Date.now() + 3600_000,
+            scopes: ["task:read"],
+            issuer: "https://auth.example.com",
+          }
+        : token === "demo-write-token"
+          ? {
+              principal: "demo-agent",
+              audience: "https://mcp.example.com/mcp",
+              expiresAtMs: Date.now() + 3600_000,
+              scopes: ["task:read", "task:write"],
+              issuer: "https://auth.example.com",
+            }
+          : null,
+  },
+});
+console.log("\n> OAuth protected-resource metadata (RFC 9728)");
+console.log(JSON.stringify(oauthServer.protectedResourceMetadata()));
+console.log("\n> OAuth authorize with no token (401 challenge)");
+console.log(JSON.stringify(oauthServer.authorizeHttpRequest(undefined, ["task:write"])));
+const oauthCall = (label: string, authorization: string): void => {
+  const line = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 27,
+    method: "tools/call",
+    params: { name: "task.create", arguments: { title: "OAuth task", amountCents: 700 } },
+  });
+  console.log(`\n> ${label}`);
+  console.log(line);
+  console.log(`< ${oauthServer.handleLine(line, { authorization })}`);
+};
+oauthCall("task.create with a read-only token (INSUFFICIENT_SCOPE)", "Bearer demo-read-token");
+oauthCall("task.create with a task:write token", "Bearer demo-write-token");
+console.log("\n> OAuth audit records (principal and scope verdict, never the token)");
+process.stdout.write(oauthServer.exportAuditNdjson());
 
 console.log("\n> audit log (NDJSON export; key fingerprints only, never the key)");
 process.stdout.write(server.exportAuditNdjson());

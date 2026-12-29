@@ -110,6 +110,21 @@
  * template variables from declared candidate sets and existing
  * resource URI segments, capped with a `hasMore` flag.
  *
+ * OAuth bearer authorization (see `oauth.ts`): with `options.oauth`
+ * configured the server is an OAuth resource server for remote
+ * deployments — it publishes RFC 9728 protected-resource metadata
+ * (`protectedResourceMetadata()`), answers header checks for an HTTP
+ * layer (`authorizeHttpRequest()`, 401 with a `WWW-Authenticate`
+ * challenge when no token is presented), and enforces per-tool
+ * `requiredScopes` fail-closed before any tool runs. The HTTP layer
+ * forwards the request's `Authorization` header as the auth context
+ * (`handleLine(line, { authorization })`); a presented bearer token
+ * must validate (audience, expiry, issuer, scopes) and never falls
+ * back to the API key. Without a header the per-call API key path is
+ * unchanged. Audit records carry the principal and scope verdict,
+ * never the token. The server issues no tokens: validation is the
+ * embedder's injected callback.
+ *
  * Discovery lists that carry no engine data (`tools/list`,
  * `resources/templates/list`, `prompts/list`) are open. Everything
  * that returns engine data (`tools/call`, `resources/list`,
@@ -134,7 +149,8 @@
  * `audit.ts` for the wire mapping) and carries a named `data.code`:
  * - JSON-RPC errors: PARSE_ERROR (-32700), INVALID_REQUEST (-32600),
  *   METHOD_NOT_FOUND (-32601), INVALID_PARAMS (-32602),
- *   UNAUTHORIZED (-32001), UNKNOWN_TOOL (-32002), RATE_LIMITED (-32003).
+ *   UNAUTHORIZED (-32001), UNKNOWN_TOOL (-32002), RATE_LIMITED (-32003),
+ *   INSUFFICIENT_SCOPE (-32012).
  * - Tool execution errors (domain failures such as INVALID_TRANSITION or
  *   NOT_FOUND) follow MCP convention: a normal result with `isError: true`
  *   and the named code plus `category: "TOOL_EXECUTION_FAILED"` inside
@@ -214,6 +230,14 @@ import {
   type OutputSchema,
 } from "./output-schema.js";
 import {
+  OAuthConfigError,
+  OAuthResourceServer,
+  validateScopes,
+  type OAuthDecision,
+  type OAuthResourceServerOptions,
+  type ProtectedResourceMetadata,
+} from "./oauth.js";
+import {
   TaskRegistry,
   TaskRegistryFullError,
   parseTaskAugmentation,
@@ -225,7 +249,7 @@ import {
 } from "./tasks.js";
 
 export const PROTOCOL_VERSION = "2024-11-05";
-export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.7.0" } as const;
+export const SERVER_INFO = { name: "agent-tools-mcp", version: "0.8.0" } as const;
 
 /** Default ceiling for one `workspace.readText` read (64 KiB). */
 export const WORKSPACE_READ_MAX_BYTES = 65536;
@@ -257,6 +281,19 @@ export const TASK_CANCELLED_CODE = -32010;
 /** JSON-RPC code when the bounded task registry holds only unexpired tasks. */
 export const TASK_REGISTRY_FULL_CODE = -32011;
 
+/** JSON-RPC code when a genuine bearer token lacks a tool's required scope (HTTP 403). */
+export const INSUFFICIENT_SCOPE_CODE = -32012;
+
+/**
+ * Transport auth context for one request: the HTTP `Authorization`
+ * header value, forwarded by the embedder's HTTP layer. Kept out of
+ * the JSON-RPC params so the token never travels inside the message
+ * body or the argument hash.
+ */
+export interface RequestAuthContext {
+  authorization?: string;
+}
+
 type JsonRpcId = string | number | null;
 
 export interface ToolDefinition {
@@ -281,6 +318,15 @@ export interface ToolDefinition {
    * specification prescribes.
    */
   execution?: { taskSupport: TaskSupport };
+  /**
+   * OAuth scopes a bearer token must carry to call this tool
+   * (enforced only on the bearer path; the API key is full access).
+   * Advertised in `tools/list`, validated at registration, and —
+   * when OAuth is configured — every scope must be in
+   * `scopesSupported` or registration/construction fails closed.
+   * Omit for a tool any genuine token may call.
+   */
+  requiredScopes?: string[];
 }
 
 /**
@@ -379,6 +425,7 @@ const TASK_OUTPUT_SCHEMA: OutputSchema = {
 export const TOOLS: ToolDefinition[] = [
   {
     name: "task.create",
+    requiredScopes: ["task:write"],
     description: "Create a task in DRAFT state with an integer-cent amount.",
     execution: { taskSupport: "optional" },
     outputSchema: TASK_OUTPUT_SCHEMA,
@@ -395,6 +442,7 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "task.advance",
+    requiredScopes: ["task:write"],
     description:
       "Advance a task with a lifecycle event: publish, start, submit, approve, pay, or cancel.",
     execution: { taskSupport: "optional" },
@@ -411,6 +459,7 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "task.get",
+    requiredScopes: ["task:read"],
     description: "Fetch a task by id, including its lifecycle history.",
     execution: { taskSupport: "optional" },
     outputSchema: TASK_OUTPUT_SCHEMA,
@@ -423,6 +472,7 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "escrow.quote",
+    requiredScopes: ["escrow:quote"],
     description:
       "Quote an escrow deposit: fee in basis points (default 250) rounded up to the next cent, charged on top of the amount.",
     execution: { taskSupport: "optional" },
@@ -451,6 +501,7 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "workspace.readText",
+    requiredScopes: ["workspace:read"],
     description:
       "Read a UTF-8 text file inside a client-declared workspace root (roots/list). Paths resolving outside every root, including via symlinks, are refused. Requires the client to have declared the roots capability and the server to have fetched roots.",
     execution: { taskSupport: "optional" },
@@ -476,6 +527,7 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "settlement.status",
+    requiredScopes: ["task:read"],
     description: "Report the settlement state derived from a task's lifecycle state.",
     execution: { taskSupport: "optional" },
     outputSchema: {
@@ -521,11 +573,22 @@ function rpcError(
   code: number,
   name: string,
   message: string,
-  extra: { category?: ToolErrorCategory; retryAfterMs?: number } = {},
+  extra: {
+    category?: ToolErrorCategory;
+    retryAfterMs?: number;
+    httpStatus?: number;
+    wwwAuthenticate?: string;
+    requiredScopes?: string[];
+    missingScopes?: string[];
+  } = {},
 ): string {
   const data: Record<string, unknown> = { code: name };
   if (extra.category !== undefined) data.category = extra.category;
   if (extra.retryAfterMs !== undefined) data.retryAfterMs = extra.retryAfterMs;
+  if (extra.httpStatus !== undefined) data.httpStatus = extra.httpStatus;
+  if (extra.wwwAuthenticate !== undefined) data.wwwAuthenticate = extra.wwwAuthenticate;
+  if (extra.requiredScopes !== undefined) data.requiredScopes = extra.requiredScopes;
+  if (extra.missingScopes !== undefined) data.missingScopes = extra.missingScopes;
   return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } });
 }
 
@@ -587,6 +650,14 @@ function checkKeys(args: Record<string, unknown>, allowed: string[]): void {
 
 export interface McpServerOptions {
   apiKey?: string;
+  /**
+   * OAuth resource-server configuration for remote deployments.
+   * When set, bearer tokens forwarded via the request auth context
+   * are validated and per-tool `requiredScopes` are enforced;
+   * malformed configuration (including a built-in tool scope
+   * missing from `scopesSupported`) throws at construction.
+   */
+  oauth?: OAuthResourceServerOptions;
   engine?: AgentToolsEngine;
   /** Pre-built audit log; takes precedence over `auditCapacity`. */
   auditLog?: AuditLog;
@@ -655,6 +726,7 @@ export class McpServer {
   readonly auditLog: AuditLog;
   readonly rateLimiter: TokenBucketRateLimiter | null;
   private readonly apiKey: string | undefined;
+  private readonly oauth: OAuthResourceServer | null;
   private readonly now: () => number;
   private readonly maxPageSize: number;
   private readonly maxCompletionValues: number;
@@ -720,6 +792,26 @@ export class McpServer {
       options.rateLimit === false
         ? null
         : new TokenBucketRateLimiter({ ...(options.rateLimit ?? {}), now: this.now });
+    this.oauth =
+      options.oauth === undefined
+        ? null
+        : new OAuthResourceServer({
+            ...options.oauth,
+            ...(options.oauth.now === undefined ? { now: this.now } : {}),
+          });
+    if (this.oauth !== null) {
+      // A tool whose scope the metadata never advertises would be
+      // unreachable over OAuth; refuse the configuration instead.
+      for (const tool of this.tools) {
+        for (const scope of tool.requiredScopes ?? []) {
+          if (!this.oauth.scopesSupported.includes(scope)) {
+            throw new OAuthConfigError(
+              `tool ${tool.name} requires scope ${scope}, which oauth.scopesSupported does not declare`,
+            );
+          }
+        }
+      }
+    }
   }
 
 
@@ -805,6 +897,30 @@ export class McpServer {
     return this.notifications.logLevel;
   }
 
+  /**
+   * RFC 9728 protected-resource metadata for the HTTP layer to serve
+   * at the well-known location, or `null` when OAuth is not
+   * configured.
+   */
+  protectedResourceMetadata(): ProtectedResourceMetadata | null {
+    return this.oauth?.protectedResourceMetadata() ?? null;
+  }
+
+  /**
+   * Authorize one HTTP request from its `Authorization` header
+   * before dispatch: no token yields the 401 `WWW-Authenticate`
+   * challenge (with the metadata URL) an MCP client needs to start
+   * discovery, a genuine under-scoped token yields 403
+   * `INSUFFICIENT_SCOPE`. Returns `null` when OAuth is not
+   * configured.
+   */
+  authorizeHttpRequest(
+    authorizationHeader: string | undefined | null,
+    requiredScopes: readonly string[] = [],
+  ): OAuthDecision | null {
+    return this.oauth?.authorize(authorizationHeader, requiredScopes) ?? null;
+  }
+
   /** Concrete resource URIs the client is subscribed to, sorted. */
   subscribedResources(): string[] {
     return this.notifications.subscriptions();
@@ -844,6 +960,19 @@ export class McpServer {
       definition.outputSchema === undefined
         ? undefined
         : validateOutputSchema(definition.outputSchema, definition.name);
+    const requiredScopes =
+      definition.requiredScopes === undefined
+        ? undefined
+        : validateScopes(definition.requiredScopes, `tool ${definition.name} requiredScopes`);
+    if (requiredScopes !== undefined && this.oauth !== null) {
+      for (const scope of requiredScopes) {
+        if (!this.oauth.scopesSupported.includes(scope)) {
+          throw new OAuthConfigError(
+            `tool ${definition.name} requires scope ${scope}, which oauth.scopesSupported does not declare`,
+          );
+        }
+      }
+    }
     if (typeof handler !== "function") {
       throw new Error(`tool ${definition.name} requires a handler function`);
     }
@@ -868,6 +997,7 @@ export class McpServer {
     }
     this.tools.push({
       ...definition,
+      ...(requiredScopes !== undefined ? { requiredScopes } : {}),
       ...(outputSchema !== undefined ? { outputSchema } : {}),
       ...(definition.execution !== undefined
         ? { execution: { ...definition.execution } }
@@ -960,7 +1090,7 @@ export class McpServer {
   }
 
   /** Handle one newline-delimited JSON-RPC message. Returns null for notifications. */
-  handleLine(line: string): string | null {
+  handleLine(line: string, authContext?: RequestAuthContext): string | null {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -995,7 +1125,7 @@ export class McpServer {
     }
     const tracked = id !== null && this.requestTracker.begin(id);
     try {
-      return this.dispatch(id, parsed.method, parsed.params);
+      return this.dispatch(id, parsed.method, parsed.params, authContext);
     } catch (err) {
       // Last-resort guard: a handler bug must surface as an error, not a crash.
       const message = err instanceof Error ? err.message : "internal error";
@@ -1005,7 +1135,7 @@ export class McpServer {
     }
   }
 
-  private dispatch(id: JsonRpcId, method: string, params: unknown): string {
+  private dispatch(id: JsonRpcId, method: string, params: unknown, authContext?: RequestAuthContext): string {
     switch (method) {
       case "initialize": {
         this.capabilities = parseClientCapabilities(params);
@@ -1038,35 +1168,35 @@ export class McpServer {
       case "ping":
         return result(id, {});
       case "tools/list":
-        return this.openList(id, "tools/list", "tools", this.tools, params);
+        return this.listTools(id, params, authContext);
       case "tools/call":
-        return this.callTool(id, params);
+        return this.callTool(id, params, authContext);
       case "resources/list":
-        return this.listResources(id, params);
+        return this.listResources(id, params, authContext);
       case "resources/templates/list":
         return this.openList(id, "resources/templates/list", "resourceTemplates", RESOURCE_TEMPLATES, params);
       case "resources/read":
-        return this.readResource(id, params);
+        return this.readResource(id, params, authContext);
       case "resources/subscribe":
-        return this.subscribeResource(id, params, true);
+        return this.subscribeResource(id, params, true, authContext);
       case "resources/unsubscribe":
-        return this.subscribeResource(id, params, false);
+        return this.subscribeResource(id, params, false, authContext);
       case "prompts/list":
         return this.openList(id, "prompts/list", "prompts", this.prompts, params);
       case "prompts/get":
-        return this.getPrompt(id, params);
+        return this.getPrompt(id, params, authContext);
       case "completion/complete":
-        return this.complete(id, params);
+        return this.complete(id, params, authContext);
       case "logging/setLevel":
         return this.setLogLevel(id, params);
       case "tasks/get":
-        return this.getTask(id, params);
+        return this.getTask(id, params, authContext);
       case "tasks/result":
-        return this.taskResult(id, params);
+        return this.taskResult(id, params, authContext);
       case "tasks/cancel":
-        return this.cancelTask(id, params);
+        return this.cancelTask(id, params, authContext);
       case "tasks/list":
-        return this.listTasks(id, params);
+        return this.listTasks(id, params, authContext);
       default:
         return rpcError(id, -32601, "METHOD_NOT_FOUND", `unknown method: ${method}`);
     }
@@ -1142,6 +1272,43 @@ export class McpServer {
     };
   }
 
+  /**
+   * `tools/list`: open discovery without a bearer token, but a
+   * presented token must be genuine and the list is then filtered
+   * to the tools its scopes may call — a client should not plan
+   * around tools it cannot invoke. Each entry still advertises its
+   * `requiredScopes`.
+   */
+  private listTools(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
+    const authorization = authContext?.authorization;
+    if (authorization === undefined) {
+      return this.openList(id, "tools/list", "tools", this.tools, params);
+    }
+    if (this.oauth === null) {
+      return rpcError(
+        id,
+        -32001,
+        "OAUTH_NOT_CONFIGURED",
+        "bearer token presented but OAuth is not configured on this server",
+        { category: "AUTH_FAILED", httpStatus: 401 },
+      );
+    }
+    const decision = this.oauth.authorize(authorization, []);
+    if (!decision.authorized) {
+      return rpcError(id, -32001, decision.code, decision.message, {
+        category: "AUTH_FAILED",
+        httpStatus: decision.status,
+        wwwAuthenticate: decision.wwwAuthenticate,
+        requiredScopes: decision.requiredScopes,
+        missingScopes: decision.missingScopes,
+      });
+    }
+    const visible = this.tools.filter((tool) =>
+      OAuthResourceServer.hasScopes(decision.scopes, tool.requiredScopes ?? []),
+    );
+    return this.openList(id, "tools/list", "tools", visible, params);
+  }
+
   /** One page of an open discovery list (`tools`/`resourceTemplates`/`prompts`). */
   private openList<T>(
     id: JsonRpcId,
@@ -1186,10 +1353,28 @@ export class McpServer {
   ): {
     keyFingerprint: string;
     finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string;
+    noteAuth: (info: {
+      authMethod: "api-key" | "oauth-bearer";
+      principal?: string;
+      scopes?: string[];
+      scopeDecision?: "granted" | "insufficient";
+    }) => void;
   } {
     const startedAtMs = this.now();
-    const keyFingerprint = fingerprintApiKey(isRecord(params) ? params.apiKey : undefined);
+    let keyFingerprint = fingerprintApiKey(isRecord(params) ? params.apiKey : undefined);
     const argsHash = hashArguments(argsForHash);
+    let authInfo: {
+      authMethod?: "api-key" | "oauth-bearer";
+      principal?: string;
+      scopes?: string[];
+      scopeDecision?: "granted" | "insufficient";
+    } = {};
+    const noteAuth = (info: typeof authInfo & { authMethod: "api-key" | "oauth-bearer" }): void => {
+      authInfo = { ...info, ...(info.scopes !== undefined ? { scopes: [...info.scopes] } : {}) };
+      if (info.principal !== undefined) {
+        keyFingerprint = fingerprintApiKey(`oauth:${info.principal}`);
+      }
+    };
     const finish = (response: string, outcome: ToolCallOutcome, errorCode?: string): string => {
       this.auditLog.append({
         at: new Date(startedAtMs).toISOString(),
@@ -1198,6 +1383,7 @@ export class McpServer {
         tool: target,
         argsHash,
         outcome,
+        ...authInfo,
         durationMs: Math.max(0, this.now() - startedAtMs),
         ...(errorCode !== undefined ? { errorCode } : {}),
       });
@@ -1211,7 +1397,7 @@ export class McpServer {
       }
       return response;
     };
-    return { keyFingerprint, finish };
+    return { keyFingerprint, finish, noteAuth };
   }
 
   /**
@@ -1225,21 +1411,90 @@ export class McpServer {
     params: unknown,
     keyFingerprint: string,
     finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string,
+    auth: {
+      context?: RequestAuthContext | undefined;
+      requiredScopes?: readonly string[];
+      noteAuth?: (info: {
+        authMethod: "api-key" | "oauth-bearer";
+        principal?: string;
+        scopes?: string[];
+        scopeDecision?: "granted" | "insufficient";
+      }) => void;
+    } = {},
   ): string | null {
-    if (!verifyApiKey(this.apiKey, isRecord(params) ? params.apiKey : undefined)) {
-      return finish(
-        rpcError(id, -32001, "UNAUTHORIZED", "missing or incorrect API key", {
-          category: "AUTH_FAILED",
-        }),
-        "AUTH_FAILED",
-        "UNAUTHORIZED",
-      );
+    let bucketKey = keyFingerprint;
+    const authorization = auth.context?.authorization;
+    if (authorization !== undefined) {
+      // A presented bearer token must validate on its own: falling
+      // back to the API key would let an expired or under-scoped
+      // token ride on a second credential.
+      if (this.oauth === null) {
+        auth.noteAuth?.({ authMethod: "oauth-bearer" });
+        return finish(
+          rpcError(
+            id,
+            -32001,
+            "OAUTH_NOT_CONFIGURED",
+            "bearer token presented but OAuth is not configured on this server",
+            { category: "AUTH_FAILED", httpStatus: 401 },
+          ),
+          "AUTH_FAILED",
+          "OAUTH_NOT_CONFIGURED",
+        );
+      }
+      const requiredScopes = auth.requiredScopes ?? [];
+      const decision = this.oauth.authorize(authorization, requiredScopes);
+      if (!decision.authorized) {
+        auth.noteAuth?.({
+          authMethod: "oauth-bearer",
+          ...(decision.principal !== undefined ? { principal: decision.principal } : {}),
+          ...(decision.scopes !== undefined ? { scopes: decision.scopes } : {}),
+          ...(decision.code === "INSUFFICIENT_SCOPE"
+            ? { scopeDecision: "insufficient" as const }
+            : {}),
+        });
+        return finish(
+          rpcError(
+            id,
+            decision.status === 403 ? INSUFFICIENT_SCOPE_CODE : -32001,
+            decision.code,
+            decision.message,
+            {
+              category: "AUTH_FAILED",
+              httpStatus: decision.status,
+              wwwAuthenticate: decision.wwwAuthenticate,
+              requiredScopes: decision.requiredScopes,
+              missingScopes: decision.missingScopes,
+            },
+          ),
+          "AUTH_FAILED",
+          decision.code,
+        );
+      }
+      auth.noteAuth?.({
+        authMethod: "oauth-bearer",
+        principal: decision.principal,
+        scopes: decision.scopes,
+        ...(requiredScopes.length > 0 ? { scopeDecision: "granted" as const } : {}),
+      });
+      bucketKey = fingerprintApiKey(`oauth:${decision.principal}`);
+    } else {
+      if (!verifyApiKey(this.apiKey, isRecord(params) ? params.apiKey : undefined)) {
+        return finish(
+          rpcError(id, -32001, "UNAUTHORIZED", "missing or incorrect API key", {
+            category: "AUTH_FAILED",
+          }),
+          "AUTH_FAILED",
+          "UNAUTHORIZED",
+        );
+      }
+      auth.noteAuth?.({ authMethod: "api-key" });
     }
     if (this.rateLimiter !== null) {
-      const decision = this.rateLimiter.tryAcquire(keyFingerprint);
+      const decision = this.rateLimiter.tryAcquire(bucketKey);
       if (!decision.allowed) {
         return finish(
-          rpcError(id, -32003, "RATE_LIMITED", "rate limit exceeded for this API key", {
+          rpcError(id, -32003, "RATE_LIMITED", "rate limit exceeded for this credential", {
             category: "RATE_LIMITED",
             retryAfterMs: decision.retryAfterMs,
           }),
@@ -1250,10 +1505,9 @@ export class McpServer {
     }
     return null;
   }
-
-  private listResources(id: JsonRpcId, params: unknown): string {
-    const { keyFingerprint, finish } = this.beginAudited(params, "RESOURCE_READ", "resources/list", {});
-    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+  private listResources(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
+    const { keyFingerprint, finish, noteAuth } = this.beginAudited(params, "RESOURCE_READ", "resources/list", {});
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish, { context: authContext, noteAuth });
     if (blocked !== null) return blocked;
     if (params !== undefined && !isRecord(params)) {
       return finish(
@@ -1294,11 +1548,11 @@ export class McpServer {
     }
   }
 
-  private readResource(id: JsonRpcId, params: unknown): string {
+  private readResource(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
     const uri = isRecord(params) && typeof params.uri === "string" ? params.uri : undefined;
     const schemeMatch = uri !== undefined ? /^([a-z][a-z0-9+.-]*):\/\//.exec(uri) : null;
     const target = uri === undefined ? "(missing)" : `resource:${schemeMatch?.[1] ?? "unknown"}`;
-    const { keyFingerprint, finish } = this.beginAudited(
+    const { keyFingerprint, finish, noteAuth } = this.beginAudited(
       params,
       "RESOURCE_READ",
       target,
@@ -1313,7 +1567,7 @@ export class McpServer {
         "INVALID_PARAMS",
       );
     }
-    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish, { context: authContext, noteAuth });
     if (blocked !== null) return blocked;
     const record = params as Record<string, unknown>;
     for (const key of Object.keys(record)) {
@@ -1383,10 +1637,10 @@ export class McpServer {
    * advertised capability already said so. Subscribe and
    * unsubscribe are idempotent.
    */
-  private subscribeResource(id: JsonRpcId, params: unknown, subscribe: boolean): string {
+  private subscribeResource(id: JsonRpcId, params: unknown, subscribe: boolean, authContext?: RequestAuthContext): string {
     const method = subscribe ? "resources/subscribe" : "resources/unsubscribe";
     const uri = isRecord(params) && typeof params.uri === "string" ? params.uri : undefined;
-    const { keyFingerprint, finish } = this.beginAudited(
+    const { keyFingerprint, finish, noteAuth } = this.beginAudited(
       params,
       "RESOURCE_READ",
       method,
@@ -1401,7 +1655,7 @@ export class McpServer {
         "INVALID_PARAMS",
       );
     }
-    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish, { context: authContext, noteAuth });
     if (blocked !== null) return blocked;
     const record = params as Record<string, unknown>;
     for (const key of Object.keys(record)) {
@@ -1465,9 +1719,9 @@ export class McpServer {
     return finish(result(id, {}), "SUCCESS");
   }
 
-  private getPrompt(id: JsonRpcId, params: unknown): string {
+  private getPrompt(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
     const name = isRecord(params) && typeof params.name === "string" ? params.name : undefined;
-    const { keyFingerprint, finish } = this.beginAudited(
+    const { keyFingerprint, finish, noteAuth } = this.beginAudited(
       params,
       "PROMPT_GET",
       name ?? "(missing)",
@@ -1482,7 +1736,7 @@ export class McpServer {
         "INVALID_PARAMS",
       );
     }
-    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish, { context: authContext, noteAuth });
     if (blocked !== null) return blocked;
     const record = params as Record<string, unknown>;
     for (const key of Object.keys(record)) {
@@ -1598,7 +1852,7 @@ export class McpServer {
    * categories. Values are capped at `maxCompletionValues`; `total`
    * counts every prefix match and `hasMore` says the cap cut some.
    */
-  private complete(id: JsonRpcId, params: unknown): string {
+  private complete(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
     const record = isRecord(params) ? params : undefined;
     const ref = record !== undefined && isRecord(record.ref) ? record.ref : undefined;
     const isPromptRef = ref?.type === "ref/prompt";
@@ -1608,7 +1862,7 @@ export class McpServer {
         : isPromptRef
           ? `completion:prompt:${typeof ref.name === "string" ? ref.name : "(missing)"}`
           : `completion:resource:${typeof ref.uri === "string" ? ref.uri : "(missing)"}`;
-    const { keyFingerprint, finish } = this.beginAudited(
+    const { keyFingerprint, finish, noteAuth } = this.beginAudited(
       params,
       isPromptRef ? "PROMPT_GET" : "RESOURCE_READ",
       target,
@@ -1623,7 +1877,7 @@ export class McpServer {
     if (record === undefined || ref === undefined) {
       return invalid("completion/complete requires params.ref");
     }
-    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish, { context: authContext, noteAuth });
     if (blocked !== null) return blocked;
     for (const key of Object.keys(record)) {
       if (key !== "ref" && key !== "argument" && key !== "context" && key !== "apiKey" && key !== "_meta") {
@@ -1938,12 +2192,12 @@ export class McpServer {
    * audited (`REQUEST_CANCELLED`); the client's reason is not
    * stored.
    */
-  async handleLineAsync(line: string): Promise<string | null> {
+  async handleLineAsync(line: string, authContext?: RequestAuthContext): Promise<string | null> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
-      return this.handleLine(line);
+      return this.handleLine(line, authContext);
     }
     if (
       !isRecord(parsed) ||
@@ -1951,12 +2205,12 @@ export class McpServer {
     ) {
       // Notifications (including notifications/cancelled) and
       // malformed lines take the synchronous path.
-      return this.handleLine(line);
+      return this.handleLine(line, authContext);
     }
     const id = parsed.id;
     const tracked = this.requestTracker.begin(id);
     try {
-      const response = await this.handleLineAsyncInner(line, parsed);
+      const response = await this.handleLineAsyncInner(line, parsed, authContext);
       return this.requestTracker.isCancelled(id) ? null : response;
     } finally {
       if (tracked) this.requestTracker.end(id);
@@ -1966,6 +2220,7 @@ export class McpServer {
   private async handleLineAsyncInner(
     line: string,
     parsed: Record<string, unknown>,
+    authContext?: RequestAuthContext,
   ): Promise<string | null> {
     if (
       !isRecord(parsed) ||
@@ -1974,15 +2229,20 @@ export class McpServer {
       parsed.params.name !== "task.create" ||
       !this.capabilities.elicitationForm ||
       this.clientRequest === undefined ||
-      !verifyApiKey(this.apiKey, parsed.params.apiKey)
+      !(
+        verifyApiKey(this.apiKey, parsed.params.apiKey) ||
+        (authContext?.authorization !== undefined &&
+          this.oauth !== null &&
+          this.oauth.authorize(authContext.authorization, ["task:write"]).authorized)
+      )
     ) {
-      return this.handleLine(line);
+      return this.handleLine(line, authContext);
     }
     const args = isRecord(parsed.params.arguments) ? parsed.params.arguments : {};
     const missing = (["title", "amountCents"] as const).filter((f) => args[f] === undefined);
-    if (missing.length === 0) return this.handleLine(line);
+    if (missing.length === 0) return this.handleLine(line, authContext);
     const progress = parseProgressToken(parsed.params);
-    if ("error" in progress) return this.handleLine(line); // audited INVALID_PARAMS there
+    if ("error" in progress) return this.handleLine(line, authContext); // audited INVALID_PARAMS there
     const properties: ElicitationSchema["properties"] = {};
     if (missing.includes("title")) {
       properties.title = { type: "string", title: "Task title", minLength: 1, maxLength: 200 };
@@ -2048,7 +2308,7 @@ export class McpServer {
         arguments: { ...args, ...(elicited.content ?? {}) },
       },
     };
-    return this.handleLine(JSON.stringify(merged));
+    return this.handleLine(JSON.stringify(merged), authContext);
   }
 
   /**
@@ -2062,6 +2322,7 @@ export class McpServer {
     id: JsonRpcId,
     method: string,
     params: unknown,
+    authContext?: RequestAuthContext,
   ):
     | { blocked: string }
     | {
@@ -2069,7 +2330,7 @@ export class McpServer {
         finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string;
       } {
     const parsed = parseTaskIdParams(method, params);
-    const { keyFingerprint, finish } = this.beginAudited(
+    const { keyFingerprint, finish, noteAuth } = this.beginAudited(
       params,
       "MCP_TASK",
       method,
@@ -2086,7 +2347,7 @@ export class McpServer {
         ),
       };
     }
-    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish, { context: authContext, noteAuth });
     if (blocked !== null) return { blocked };
     this.sweepExpiredTasks();
     return { taskId: parsed.taskId, finish };
@@ -2122,8 +2383,8 @@ export class McpServer {
   }
 
   /** `tasks/get`: poll one task's status. Guarded and audited like a tool call. */
-  private getTask(id: JsonRpcId, params: unknown): string {
-    const begun = this.beginTaskMethod(id, "tasks/get", params);
+  private getTask(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
+    const begun = this.beginTaskMethod(id, "tasks/get", params, authContext);
     if ("blocked" in begun) return begun.blocked;
     const view = this.taskRegistry.get(begun.taskId);
     if (view === undefined || view === "expired") {
@@ -2139,8 +2400,8 @@ export class McpServer {
    * fails closed with `TASK_NOT_READY` (poll `tasks/get`), a
    * cancelled task with `TASK_CANCELLED`.
    */
-  private taskResult(id: JsonRpcId, params: unknown): string {
-    const begun = this.beginTaskMethod(id, "tasks/result", params);
+  private taskResult(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
+    const begun = this.beginTaskMethod(id, "tasks/result", params, authContext);
     if ("blocked" in begun) return begun.blocked;
     const outcome = this.taskRegistry.outcome(begun.taskId);
     if (outcome === undefined || outcome === "expired") {
@@ -2204,8 +2465,8 @@ export class McpServer {
    * handler that finishes anyway has its result discarded and
    * counted. Cancelling a terminal task is idempotent.
    */
-  private cancelTask(id: JsonRpcId, params: unknown): string {
-    const begun = this.beginTaskMethod(id, "tasks/cancel", params);
+  private cancelTask(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
+    const begun = this.beginTaskMethod(id, "tasks/cancel", params, authContext);
     if ("blocked" in begun) return begun.blocked;
     const wasWorking = this.taskRuntimes.has(begun.taskId);
     const view = this.taskRegistry.cancel(begun.taskId);
@@ -2226,9 +2487,9 @@ export class McpServer {
    * they stand, so a status change between pages fails closed with
    * `INVALID_CURSOR` instead of returning a shifted page.
    */
-  private listTasks(id: JsonRpcId, params: unknown): string {
-    const { keyFingerprint, finish } = this.beginAudited(params, "MCP_TASK", "tasks/list", {});
-    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+  private listTasks(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
+    const { keyFingerprint, finish, noteAuth } = this.beginAudited(params, "MCP_TASK", "tasks/list", {});
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish, { context: authContext, noteAuth });
     if (blocked !== null) return blocked;
     const page = this.parsePageParams(params);
     if ("error" in page) {
@@ -2583,10 +2844,10 @@ export class McpServer {
     this.finalizeTaskRuntime(taskId, mapped.auditOutcome, mapped.errorCode);
   }
 
-  private callTool(id: JsonRpcId, params: unknown): string {
+  private callTool(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
     const toolName =
       isRecord(params) && typeof params.name === "string" ? params.name : "(missing)";
-    const { keyFingerprint, finish } = this.beginAudited(
+    const { keyFingerprint, finish, noteAuth } = this.beginAudited(
       params,
       "TOOL_CALL",
       toolName,
@@ -2602,7 +2863,16 @@ export class McpServer {
         "INVALID_PARAMS",
       );
     }
-    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish);
+    // The tool's declared scopes gate the bearer path before
+    // anything runs; an unknown tool requires none, so a genuine
+    // token still reaches the UNKNOWN_TOOL verdict below.
+    const requiredScopes =
+      this.tools.find((tool) => tool.name === params.name)?.requiredScopes ?? [];
+    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish, {
+      context: authContext,
+      requiredScopes,
+      noteAuth,
+    });
     if (blocked !== null) return blocked;
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!isRecord(args)) {

@@ -2,7 +2,7 @@
   "bin": {
     "agent-tools-mcp": "dist/src/index.js"
   },
-  "description": "Zero-dependency MCP (Model Context Protocol) server over stdio exposing task-lifecycle and escrow tools, URI resources, and prompt templates with API-key auth",
+  "description": "Zero-dependency MCP (Model Context Protocol) server over stdio exposing task-lifecycle and escrow tools, URI resources, and prompt templates with API-key and OAuth bearer authorization",
   "devDependencies": {
     "@types/node": "^26.6.6",
     "typescript": "^7.0.2"
@@ -28,7 +28,8 @@
     "tool-calling",
     "json-rpc",
     "typescript",
-    "zero-dependency"
+    "zero-dependency",
+    "oauth"
   ],
   "license": "MIT",
   "main": "dist/src/index.js",
@@ -49,5 +50,5 @@
   },
   "type": "module",
   "types": "dist/src/index.d.ts",
-  "version": "0.7.0"
+  "version": "0.8.0"
 }
