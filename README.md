@@ -1,8 +1,8 @@
 # agent-tools-mcp
 
-A zero-runtime-dependency [MCP](https://modelcontextprotocol.io/) (Model Context Protocol) server in TypeScript. It speaks JSON-RPC 2.0 over newline-delimited stdio and implements all three MCP primitives for AI agents: tools (a task lifecycle, create → advance → settle, plus escrow fee quotes), resources (URI-addressed read-only views of the same engine state), and prompts (parameterized templates rendered from that state), guarded by per-call API-key auth and OAuth bearer authorization with per-tool scopes, with cursor pagination on every list method, argument completion (`completion/complete`), resource subscriptions with list-changed notifications and resumable session event replay (`Last-Event-ID` with explicit gap detection), progress reporting with cooperative request cancellation, client-controlled logging (`logging/setLevel` + `notifications/message`), long-running tasks (task-augmented tool calls with polling, result replay, cancellation, and TTL expiry), tool `outputSchema` declarations enforced against `structuredContent` before it reaches the wire, dynamic tool/prompt registration, and capability-negotiated client features: elicitation (`elicitation/create`), workspace roots (`roots/list`), and sampling (`sampling/createMessage`).
+A zero-runtime-dependency [MCP](https://modelcontextprotocol.io/) (Model Context Protocol) server in TypeScript. It speaks JSON-RPC 2.0 over newline-delimited stdio and implements all three MCP primitives for AI agents: tools (a task lifecycle, create → advance → settle, plus escrow fee quotes), resources (URI-addressed read-only views of the same engine state), and prompts (parameterized templates rendered from that state), guarded by per-call API-key auth and OAuth bearer authorization with per-tool scopes, with cursor pagination on every list method, argument completion (`completion/complete`), resource subscriptions with list-changed notifications and resumable session event replay (`Last-Event-ID` with explicit gap detection), progress reporting with cooperative request cancellation, client-controlled logging (`logging/setLevel` + `notifications/message`), long-running tasks (task-augmented tool calls with polling, result replay, cancellation, and TTL expiry), tool `outputSchema` declarations enforced against `structuredContent` before it reaches the wire, tool annotations (`readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`) with a client-side policy gate that auto-approves read-only tools and forces approval for destructive ones, dynamic tool/prompt registration, and capability-negotiated client features: elicitation (`elicitation/create`), workspace roots (`roots/list`), and sampling (`sampling/createMessage`).
 
-Built to be read as much as run: the protocol layer, the auth check, the state machine, the resources/prompts surface, the pagination layer, the notification layer, the logging layer, the long-running-task layer, the output-schema layer, the client-capability layer, the OAuth resource-server layer, and the audit/rate-limit layer are each a single file with behavior pinned by tests (179 tests, all passing).
+Built to be read as much as run: the protocol layer, the auth check, the state machine, the resources/prompts surface, the pagination layer, the notification layer, the logging layer, the long-running-task layer, the output-schema layer, the tool-annotation/policy layer, the client-capability layer, the OAuth resource-server layer, and the audit/rate-limit layer are each a single file with behavior pinned by tests (199 tests, all passing).
 
 ## Quickstart
 
@@ -71,6 +71,30 @@ Every tool also declares an `outputSchema` in `tools/list`: a JSON Schema object
 ```
 
 (Real output from `npm run demo`, where an embedder-registered `quote.fee` returns `feeCents: 2.5` against its declared integer schema.) Violations name the JSON-pointer-style path, the rule, and the expected/actual types, never the offending value, and the list is capped at 20 with a `truncated` flag. Embedder tools declare `outputSchema` at `registerTool` time; the schema itself is validated fail-closed there (object-typed root, supported keywords only, compilable patterns, sane bounds, depth/node caps) and stored as a deep copy, so mutating the caller's object afterwards cannot weaken enforcement. A tool without an `outputSchema` keeps the previous unchecked behaviour, and error results (`isError: true`) are exempt: the schema describes success. The validator (`validateStructuredContent`, plus `validateOutputSchema` for the declaration) is exported for clients that want to check payloads from other servers the same way.
+
+## Tool annotations and the client policy gate
+
+Every tool declares MCP `annotations` in `tools/list` so a client can gate calls by declared risk instead of prompting for everything or trusting everything: `task.get`, `escrow.quote`, `workspace.readText`, and `settlement.status` are `readOnlyHint: true` (idempotent, closed-world), `task.create` writes but is not destructive, and `task.advance` is `destructiveHint: true` because `pay`/`cancel` are irreversible. Embedder tools declare annotations at `registerTool` time; the known hint fields are type-checked fail-closed there (`readOnlyHint: "yes"` is rejected by name with `INVALID_TOOL_ANNOTATIONS`), unknown fields pass through verbatim for forward compatibility, and the stored copy cannot be mutated by the caller afterwards.
+
+The exported client gate (`evaluateToolPolicy` / `authorizeToolCall` in `src/tool-policy.ts`) consumes those declarations the way a cautious client should. Annotations are a server's self-declaration, so missing hints resolve to the least-trusted specification defaults (not read-only, destructive, non-idempotent, open-world), never to "probably safe":
+
+```ts
+import { authorizeToolCall, evaluateToolPolicy, TOOLS } from "@toniadreal/agent-tools-mcp";
+
+evaluateToolPolicy(TOOLS.find((t) => t.name === "task.get")!);
+// { decision: "allow", reasons: ["read_only"], ... }
+evaluateToolPolicy({ name: "mystery.tool" }); // no annotations declared
+// { decision: "require-approval",
+//   reasons: ["annotations_missing_untrusted", "destructive", "open_world", "non_idempotent"], ... }
+
+const advance = TOOLS.find((t) => t.name === "task.advance")!;
+await authorizeToolCall(advance);            // allowed: false (approval_callback_missing)
+await authorizeToolCall(advance, {}, async ({ tool, reasons }) => askUser(tool, reasons));
+```
+
+Policy switches harden the gate further: `readOnlyOnly`, `denyDestructive`, `denyOpenWorld`, a per-tool `deniedTools` list, and `requireApprovalForOpenWorld` (gate read-only web tools too). A contradictory declaration (`readOnlyHint` and `destructiveHint` both true) is never auto-approved. When a server reconnects or announces `notifications/tools/list_changed`, `compareToolAnnotations(previous, current)` diffs the manifests: a tool that was read-only and now writes, gains destructive/open-world reach, loses idempotence, or drops its annotations entirely is reported as a `capability_upgrade` with `requiresReapproval: true`, so a silent risk escalation cannot ride on an earlier approval.
+
+Honest boundary: annotations are self-declared and unverifiable by the gate. The policy layer decides whether a call may proceed or needs a human; it is not a sandbox and does not prove a tool behaves as declared. Process isolation for untrusted servers remains the embedder's job.
 
 ## Resources
 

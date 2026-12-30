@@ -208,6 +208,28 @@ export type {
 } from "./surface.js";
 export type { McpServerOptions } from "./server.js";
 export {
+  TOOL_ANNOTATION_TITLE_MAX_LENGTH,
+  ToolAnnotationError,
+  authorizeToolCall,
+  compareToolAnnotations,
+  evaluateToolPolicy,
+  resolveToolAnnotations,
+  validateToolAnnotations,
+} from "./tool-policy.js";
+export type {
+  AnnotatedTool,
+  ResolvedToolAnnotations,
+  ToolAnnotationDrift,
+  ToolAnnotationDriftKind,
+  ToolAnnotations,
+  ToolApprovalCallback,
+  ToolApprovalRequest,
+  ToolAuthorization,
+  ToolPolicyDecision,
+  ToolPolicyDecisionKind,
+  ToolPolicyOptions,
+} from "./tool-policy.js";
+export {
   AuditLog,
   TokenBucketRateLimiter,
   TOOL_ERROR_TAXONOMY,

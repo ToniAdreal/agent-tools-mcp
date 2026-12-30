@@ -11,7 +11,9 @@
  * a task-augmented tool call (handle, poll, result) -> an embedder
  * tool drifting from its declared outputSchema (refused) -> OAuth
  * bearer authorization on a second, OAuth-configured instance
- * (metadata, 401 challenge, insufficient scope, scoped call).
+ * (metadata, 401 challenge, insufficient scope, scoped call) ->
+ * tool annotations through the client policy gate (read-only
+ * auto-allow, destructive approval, undeclared tool untrusted).
  * The demo client
  * declares all three client
  * capabilities, answers the server-initiated requests in-process,
@@ -22,7 +24,8 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { McpServer } from "./server.js";
+import { McpServer, TOOLS } from "./server.js";
+import { authorizeToolCall, evaluateToolPolicy } from "./tool-policy.js";
 
 const workspaceDir = mkdtempSync(join(tmpdir(), "agent-tools-mcp-demo-"));
 writeFileSync(join(workspaceDir, "notes.txt"), "ship the elicitation demo\n");
@@ -398,3 +401,19 @@ process.stdout.write(oauthServer.exportAuditNdjson());
 
 console.log("\n> audit log (NDJSON export; key fingerprints only, never the key)");
 process.stdout.write(server.exportAuditNdjson());
+
+console.log("\n> client policy gate over tool annotations");
+for (const tool of TOOLS) {
+  const decision = evaluateToolPolicy(tool);
+  console.log(`${tool.name}: ${decision.decision} (${decision.reasons.join(", ")})`);
+}
+console.log(
+  `undeclared.tool: ${evaluateToolPolicy({ name: "undeclared.tool" }).decision} (missing annotations are untrusted, never safe)`,
+);
+const advance = TOOLS.find((t) => t.name === "task.advance") as (typeof TOOLS)[number];
+console.log(
+  `authorize task.advance without an approval callback: allowed=${(await authorizeToolCall(advance)).allowed}`,
+);
+console.log(
+  `authorize task.advance with approval: allowed=${(await authorizeToolCall(advance, {}, () => true)).allowed}`,
+);

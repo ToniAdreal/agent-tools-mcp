@@ -93,6 +93,18 @@
  * every `tasks/*` call is guarded and audited under `MCP_TASK`.
  * Tasks are in-process state and die with the process.
  *
+ * Tool annotations (see `tool-policy.ts`): every built-in tool
+ * declares MCP `annotations` in `tools/list` (`readOnlyHint`,
+ * `destructiveHint`, `idempotentHint`, `openWorldHint`, `title`)
+ * so a client can gate calls by declared risk — auto-approving
+ * read-only tools and forcing a human approval for destructive
+ * ones. Embedder tools may declare annotations at registration;
+ * known hint fields are type-checked fail-closed there, unknown
+ * fields pass through verbatim for forward compatibility, and the
+ * stored copy cannot be mutated by the caller afterwards. The
+ * exported client policy gate treats a tool that declares nothing
+ * as least-trusted (the specification defaults), never as safe.
+ *
  * Tool output schemas (see `output-schema.ts`): every built-in tool
  * declares an `outputSchema` in `tools/list`, embedder tools may
  * declare one at registration, and a successful payload is validated
@@ -239,6 +251,10 @@ import {
   type ProtectedResourceMetadata,
 } from "./oauth.js";
 import {
+  validateToolAnnotations,
+  type ToolAnnotations,
+} from "./tool-policy.js";
+import {
   TaskRegistry,
   TaskRegistryFullError,
   parseTaskAugmentation,
@@ -328,6 +344,16 @@ export interface ToolDefinition {
    * Omit for a tool any genuine token may call.
    */
   requiredScopes?: string[];
+  /**
+   * MCP tool annotations (`readOnlyHint`, `destructiveHint`,
+   * `idempotentHint`, `openWorldHint`, `title`) advertised in
+   * `tools/list` so clients can gate calls by declared risk.
+   * Validated at registration (known hints must be booleans,
+   * unknown fields pass through verbatim) and stored as a copy.
+   * Omit and the client policy gate treats the tool as
+   * least-trusted, per the specification defaults.
+   */
+  annotations?: ToolAnnotations;
 }
 
 /**
@@ -426,6 +452,13 @@ const TASK_OUTPUT_SCHEMA: OutputSchema = {
 export const TOOLS: ToolDefinition[] = [
   {
     name: "task.create",
+    annotations: {
+      title: "Create task",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     requiredScopes: ["task:write"],
     description: "Create a task in DRAFT state with an integer-cent amount.",
     execution: { taskSupport: "optional" },
@@ -443,6 +476,14 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "task.advance",
+    annotations: {
+      title: "Advance task",
+      readOnlyHint: false,
+      // pay/cancel are irreversible lifecycle transitions.
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     requiredScopes: ["task:write"],
     description:
       "Advance a task with a lifecycle event: publish, start, submit, approve, pay, or cancel.",
@@ -460,6 +501,13 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "task.get",
+    annotations: {
+      title: "Get task",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     requiredScopes: ["task:read"],
     description: "Fetch a task by id, including its lifecycle history.",
     execution: { taskSupport: "optional" },
@@ -473,6 +521,13 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "escrow.quote",
+    annotations: {
+      title: "Quote escrow fee",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     requiredScopes: ["escrow:quote"],
     description:
       "Quote an escrow deposit: fee in basis points (default 250) rounded up to the next cent, charged on top of the amount.",
@@ -502,6 +557,14 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "workspace.readText",
+    annotations: {
+      title: "Read workspace file",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      // Scoped to client-declared roots only, never the open world.
+      openWorldHint: false,
+    },
     requiredScopes: ["workspace:read"],
     description:
       "Read a UTF-8 text file inside a client-declared workspace root (roots/list). Paths resolving outside every root, including via symlinks, are refused. Requires the client to have declared the roots capability and the server to have fetched roots.",
@@ -528,6 +591,13 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "settlement.status",
+    annotations: {
+      title: "Settlement status",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     requiredScopes: ["task:read"],
     description: "Report the settlement state derived from a task's lifecycle state.",
     execution: { taskSupport: "optional" },
@@ -745,7 +815,10 @@ export class McpServer {
   private rootsCache: WorkspaceRoot[] | null = null;
   private readonly notifications: NotificationHub;
   private readonly requestTracker = new RequestTracker();
-  private readonly tools: ToolDefinition[] = TOOLS.map((t) => ({ ...t }));
+  private readonly tools: ToolDefinition[] = TOOLS.map((t) => ({
+    ...t,
+    ...(t.annotations !== undefined ? { annotations: { ...t.annotations } } : {}),
+  }));
   private readonly prompts: PromptDefinition[] = PROMPTS.map((p) => ({
     ...p,
     arguments: p.arguments.map((a) => ({ ...a })),
@@ -986,6 +1059,10 @@ export class McpServer {
       definition.outputSchema === undefined
         ? undefined
         : validateOutputSchema(definition.outputSchema, definition.name);
+    // Fail closed on malformed annotations at registration, and
+    // store the validated copy (unknown fields preserved verbatim)
+    // so later caller mutation cannot soften the declared risk.
+    const annotations = validateToolAnnotations(definition.annotations, definition.name);
     const requiredScopes =
       definition.requiredScopes === undefined
         ? undefined
@@ -1028,6 +1105,7 @@ export class McpServer {
       ...(definition.execution !== undefined
         ? { execution: { ...definition.execution } }
         : {}),
+      ...(annotations !== undefined ? { annotations } : {}),
     });
     this.customTools.set(definition.name, handler);
     this.notifications.notifyListChanged("tools");
