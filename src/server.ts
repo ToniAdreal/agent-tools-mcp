@@ -223,6 +223,7 @@ import {
   type NotificationStats,
 } from "./notifications.js";
 import { parseSetLevelParams, type LogLevel } from "./logging.js";
+import type { StoredServerEvent } from "./event-store.js";
 import {
   OutputSchemaViolationError,
   validateOutputSchema,
@@ -701,6 +702,13 @@ export interface McpServerOptions {
    */
   clientNotification?: NotificationSink;
   /**
+   * Ring capacity of the resumable session event store (retained
+   * server notifications a reconnecting client can replay from its
+   * `Last-Event-ID`). Default 256, ceiling 10000; malformed values
+   * throw at construction.
+   */
+  eventStoreCapacity?: number;
+  /**
    * Retention window for a long-running task when the client
    * requests no `ttl` (milliseconds from creation, covering the
    * working period and result retention; clamped to one hour).
@@ -777,7 +785,12 @@ export class McpServer {
         : {}),
       ...(options.maxTasks !== undefined ? { maxTasks: options.maxTasks } : {}),
     });
-    this.notifications = new NotificationHub(options.clientNotification);
+    this.notifications = new NotificationHub(
+      options.clientNotification,
+      options.eventStoreCapacity !== undefined
+        ? { eventStoreCapacity: options.eventStoreCapacity }
+        : {},
+    );
     const clientRequestTimeoutMs = options.clientRequestTimeoutMs ?? 120000;
     if (!Number.isInteger(clientRequestTimeoutMs) || clientRequestTimeoutMs < 1) {
       throw new Error(
@@ -818,6 +831,19 @@ export class McpServer {
   /** Notification delivery counters (sent / failed / suppressed / subscriptions). */
   notificationStats(): NotificationStats {
     return this.notifications.stats();
+  }
+
+  /**
+   * Replay retained server notifications after a reconnecting
+   * client's `Last-Event-ID` (number, or the header string a
+   * streamable-HTTP transport would forward). Throws
+   * `EventGapError` (`EVENT_GAP`) when the id was evicted from the
+   * bounded store or is ahead of it — the client must resync in
+   * full rather than trust a partial stream. Replay is read-only:
+   * it re-executes no tool and re-sends no completed response.
+   */
+  replayNotifications(lastEventId: unknown): StoredServerEvent[] {
+    return this.notifications.replayAfter(lastEventId);
   }
 
   /** Cancellation counters (in-flight / cancelled / ignored). */

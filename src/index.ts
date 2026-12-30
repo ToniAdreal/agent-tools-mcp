@@ -119,11 +119,27 @@ export type {
 export { NotificationHub } from "./notifications.js";
 export type {
   ListChangedSurface,
+  NotificationHubOptions,
   NotificationSink,
   NotificationStats,
   ServerNotification,
   ServerNotificationMethod,
 } from "./notifications.js";
+export {
+  DEFAULT_EVENT_STORE_CAPACITY,
+  MAX_EVENT_STORE_CAPACITY,
+  EventGapError,
+  EventStoreConfigError,
+  InvalidLastEventIdError,
+  SessionEventStore,
+  parseLastEventId,
+  redactEventParams,
+} from "./event-store.js";
+export type {
+  EventStoreOptions,
+  EventStoreStats,
+  StoredServerEvent,
+} from "./event-store.js";
 export {
   ClientCapabilityError,
   NO_CLIENT_CAPABILITIES,

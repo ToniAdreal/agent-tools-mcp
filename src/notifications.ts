@@ -45,6 +45,17 @@
  * counted, never put on the wire, so a client that asked for
  * warnings only can verify it was not spammed with debug output.
  *
+ * Every eligible notification is also sequenced into a bounded
+ * session event store (see `event-store.ts`) before delivery is
+ * attempted, so a reconnecting client can replay what it missed
+ * from its `Last-Event-ID` — including notifications generated
+ * while no sink was wired. Notifications that were never eligible
+ * (unsubscribed URI, list change before `initialize`, filtered log
+ * record, non-monotonic progress) are not events and are not
+ * stored. The store survives a fresh `initialize` in the same
+ * process; replay is read-only and never re-delivers through the
+ * sink or re-executes anything.
+ *
  * Task status transitions (`notifications/tasks/status`, see
  * `tasks.ts`) ride the same sink: when a long-running task reaches
  * a terminal state the hub pushes the full task object, so a
@@ -59,6 +70,11 @@ import {
   type ProgressUpdate,
 } from "./progress.js";
 import type { McpTask } from "./tasks.js";
+import {
+  SessionEventStore,
+  type EventStoreStats,
+  type StoredServerEvent,
+} from "./event-store.js";
 import {
   DEFAULT_LOG_LEVEL,
   logSeverity,
@@ -80,6 +96,12 @@ export type ServerNotificationMethod =
 export interface ServerNotification {
   method: ServerNotificationMethod;
   params: Record<string, unknown>;
+  /**
+   * Monotonic session event id assigned by the hub (the value a
+   * streamable-HTTP transport would frame as the SSE `id:` field
+   * and a reconnecting client reports back as `Last-Event-ID`).
+   */
+  eventId: number;
 }
 
 /**
@@ -121,10 +143,19 @@ export interface NotificationStats {
   logFiltered: number;
   /** Task status notifications handed to the sink without it throwing. */
   taskStatus: number;
+  /** Session event store counters (retained / evicted / id window). */
+  events: EventStoreStats;
+}
+
+/** Hub wiring beyond the sink. */
+export interface NotificationHubOptions {
+  /** Event-store ring capacity. Default 256. */
+  eventStoreCapacity?: number;
 }
 
 export class NotificationHub {
   private readonly sink: NotificationSink | undefined;
+  private readonly eventStore: SessionEventStore;
   private readonly subscribedUris = new Set<string>();
   private clientReady = false;
   private sent = 0;
@@ -137,8 +168,30 @@ export class NotificationHub {
   private logFiltered = 0;
   private taskStatusSent = 0;
 
-  constructor(sink?: NotificationSink) {
+  constructor(sink?: NotificationSink, options: NotificationHubOptions = {}) {
     this.sink = sink;
+    this.eventStore = new SessionEventStore(
+      options.eventStoreCapacity !== undefined
+        ? { capacity: options.eventStoreCapacity }
+        : {},
+    );
+  }
+
+  /**
+   * Replay retained events after a reconnecting client's
+   * `Last-Event-ID` (number, or the header string). Throws
+   * `EventGapError` (`EVENT_GAP`, full resync required) when the
+   * id was evicted or is ahead of this store, and
+   * `InvalidLastEventIdError` for a malformed id. Read-only: no
+   * sink delivery, no tool execution, no response re-send.
+   */
+  replayAfter(lastEventId: unknown): StoredServerEvent[] {
+    return this.eventStore.replayAfter(lastEventId);
+  }
+
+  /** Event-store counters (retained / recorded / evicted / window). */
+  eventStats(): EventStoreStats {
+    return this.eventStore.stats();
   }
 
   /** True when a transport sink is wired, so delivery is possible at all. */
@@ -298,16 +351,22 @@ export class NotificationHub {
       logSent: this.logSent,
       logFiltered: this.logFiltered,
       taskStatus: this.taskStatusSent,
+      events: this.eventStore.stats(),
     };
   }
 
-  private deliver(notification: ServerNotification): boolean {
+  private deliver(notification: Omit<ServerNotification, "eventId">): boolean {
+    // Sequence first: an eligible notification is an event even
+    // when no sink is wired or the sink throws, so a reconnecting
+    // client can replay exactly what it missed. Stored params are
+    // redacted copies; the sink gets the same redacted params.
+    const stored = this.eventStore.append(notification.method, notification.params);
     if (this.sink === undefined) {
       this.suppressed += 1;
       return false;
     }
     try {
-      this.sink(notification);
+      this.sink({ method: notification.method, params: stored.params, eventId: stored.id });
       this.sent += 1;
       return true;
     } catch {

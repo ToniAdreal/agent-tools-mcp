@@ -1,6 +1,6 @@
 # agent-tools-mcp
 
-A zero-runtime-dependency [MCP](https://modelcontextprotocol.io/) (Model Context Protocol) server in TypeScript. It speaks JSON-RPC 2.0 over newline-delimited stdio and implements all three MCP primitives for AI agents: tools (a task lifecycle, create → advance → settle, plus escrow fee quotes), resources (URI-addressed read-only views of the same engine state), and prompts (parameterized templates rendered from that state), guarded by per-call API-key auth and OAuth bearer authorization with per-tool scopes, with cursor pagination on every list method, argument completion (`completion/complete`), resource subscriptions with list-changed notifications, progress reporting with cooperative request cancellation, client-controlled logging (`logging/setLevel` + `notifications/message`), long-running tasks (task-augmented tool calls with polling, result replay, cancellation, and TTL expiry), tool `outputSchema` declarations enforced against `structuredContent` before it reaches the wire, dynamic tool/prompt registration, and capability-negotiated client features: elicitation (`elicitation/create`), workspace roots (`roots/list`), and sampling (`sampling/createMessage`).
+A zero-runtime-dependency [MCP](https://modelcontextprotocol.io/) (Model Context Protocol) server in TypeScript. It speaks JSON-RPC 2.0 over newline-delimited stdio and implements all three MCP primitives for AI agents: tools (a task lifecycle, create → advance → settle, plus escrow fee quotes), resources (URI-addressed read-only views of the same engine state), and prompts (parameterized templates rendered from that state), guarded by per-call API-key auth and OAuth bearer authorization with per-tool scopes, with cursor pagination on every list method, argument completion (`completion/complete`), resource subscriptions with list-changed notifications and resumable session event replay (`Last-Event-ID` with explicit gap detection), progress reporting with cooperative request cancellation, client-controlled logging (`logging/setLevel` + `notifications/message`), long-running tasks (task-augmented tool calls with polling, result replay, cancellation, and TTL expiry), tool `outputSchema` declarations enforced against `structuredContent` before it reaches the wire, dynamic tool/prompt registration, and capability-negotiated client features: elicitation (`elicitation/create`), workspace roots (`roots/list`), and sampling (`sampling/createMessage`).
 
 Built to be read as much as run: the protocol layer, the auth check, the state machine, the resources/prompts surface, the pagination layer, the notification layer, the logging layer, the long-running-task layer, the output-schema layer, the client-capability layer, the OAuth resource-server layer, and the audit/rate-limit layer are each a single file with behavior pinned by tests (179 tests, all passing).
 
@@ -145,6 +145,18 @@ Delivery needs a notification sink: the stdio entry point wires one to the same 
 {"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"task://task-1"}}
 {"jsonrpc":"2.0","method":"notifications/resources/list_changed","params":{}}
 ```
+
+## Resumable session event replay
+
+Every eligible server notification — resource updates, list changes, progress, log records, task status — is sequenced with a monotonic event id and retained in a bounded in-process ring (default 256 events, `eventStoreCapacity` option, ceiling 10000) before delivery is attempted, so notifications generated while a client is disconnected (or while no sink is wired) are not lost. The sink receives the id as `eventId` — the value a streamable-HTTP transport frames as the SSE `id:` field — and a reconnecting client reports the last id it saw:
+
+```ts
+// Client last saw event 41 before the connection dropped.
+const missed = server.replayNotifications("41"); // [{ id: 42, method, params }, ...]
+server.replayNotifications(42); // exactly at latest -> []
+```
+
+Replay returns exactly the events after the reported id, in order, as defensive copies with credential-shaped keys (`apiKey`, `authorization`, …) redacted. If the reported id has already been evicted from the ring, or is ahead of everything this process has issued, replay throws `EventGapError` (`EVENT_GAP`, `requiresResync: true`, with the retained window) instead of silently skipping the missing span — the client must resync in full (re-list, re-read, re-subscribe). A malformed id throws `InvalidLastEventIdError`. Notifications that were never eligible (unsubscribed URI, list change before `initialize`, a log record below the threshold, non-monotonic progress) are not events and are never stored. Replay is read-only: it re-executes no tool, re-sends no completed request's response, and does not re-deliver through the live sink. The store survives a fresh `initialize` in the same process (subscriptions do not), and `notificationStats().events` reports `retained` / `recorded` / `evicted` / `oldestId` / `latestId`, so eviction is observable rather than silent. Honest boundary: this is the transport-agnostic server half of MCP resumability — there is no streamable HTTP transport here to frame SSE `id:` fields, and the ring is process memory, not durable storage; a restart loses it and ids restart from 1.
 
 ## Progress and cancellation
 

@@ -399,6 +399,7 @@ test("hub suppresses unsubscribed updates and pre-initialize list changes", () =
     logSent: 0,
     logFiltered: 0,
     taskStatus: 0,
+    events: { capacity: 256, retained: 0, recorded: 0, evicted: 0, oldestId: null, latestId: 0 },
   });
 
   hub.setClientReady(true);
@@ -419,5 +420,6 @@ test("hub suppresses unsubscribed updates and pre-initialize list changes", () =
     logSent: 0,
     logFiltered: 0,
     taskStatus: 0,
+    events: { capacity: 256, retained: 2, recorded: 2, evicted: 0, oldestId: 1, latestId: 2 },
   });
 });
