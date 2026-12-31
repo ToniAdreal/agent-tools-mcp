@@ -265,7 +265,11 @@ export class NotificationHub {
    * breaking the monotonicity rule on the wire. Returns true when
    * the sink accepted the notification.
    */
-  notifyProgress(token: ProgressToken, update: ProgressUpdate): boolean {
+  notifyProgress(
+    token: ProgressToken,
+    update: ProgressUpdate,
+    meta?: Record<string, unknown>,
+  ): boolean {
     const validated = validateProgressUpdate(update);
     const key = `${typeof token}:${String(token)}`;
     const last = this.lastProgress.get(key);
@@ -278,7 +282,11 @@ export class NotificationHub {
     this.lastProgress.set(key, validated.progress);
     const delivered = this.deliver({
       method: "notifications/progress",
-      params: { progressToken: token, ...validated },
+      params: {
+        progressToken: token,
+        ...validated,
+        ...(meta !== undefined ? { _meta: meta } : {}),
+      },
     });
     if (delivered) this.progressSent += 1;
     return delivered;
@@ -312,7 +320,12 @@ export class NotificationHub {
    * and counted instead of reaching the wire. Returns true when
    * the sink accepted the notification.
    */
-  notifyLog(level: LogLevel, logger: string, data: unknown): boolean {
+  notifyLog(
+    level: LogLevel,
+    logger: string,
+    data: unknown,
+    meta?: Record<string, unknown>,
+  ): boolean {
     const validated = validateLogMessage(level, logger, data);
     if (logSeverity(validated.level) < logSeverity(this.logThreshold)) {
       this.logFiltered += 1;
@@ -320,7 +333,12 @@ export class NotificationHub {
     }
     const delivered = this.deliver({
       method: "notifications/message",
-      params: { level: validated.level, logger: validated.logger, data: validated.data },
+      params: {
+        level: validated.level,
+        logger: validated.logger,
+        data: validated.data,
+        ...(meta !== undefined ? { _meta: meta } : {}),
+      },
     });
     if (delivered) this.logSent += 1;
     return delivered;

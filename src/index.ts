@@ -247,6 +247,19 @@ export type {
   ToolErrorCategory,
   ToolErrorMapping,
 } from "./audit.js";
+export {
+  INVALID_TRACE_CONTEXT,
+  TRACESTATE_MAX_LENGTH,
+  TRACESTATE_MAX_MEMBERS,
+  childTraceContext,
+  extractTraceContext,
+  formatTraceparent,
+  generateSpanId,
+  parseTraceparent,
+  parseTracestate,
+  traceMeta,
+} from "./trace-context.js";
+export type { ChildTraceContext, TraceContext, TraceExtraction } from "./trace-context.js";
 export { AgentToolsEngine, EngineError, TASK_EVENTS, allowedEventsForState } from "./engine.js";
 export type { Task, TaskState, TaskEvent, EscrowQuote, SettlementStatus } from "./engine.js";
 

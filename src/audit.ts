@@ -115,6 +115,29 @@ export interface ToolCallAuditRecord {
    * not and the tool never ran.
    */
   scopeDecision?: "granted" | "insufficient";
+  /**
+   * W3C trace id of the caller's trace, when the call carried a
+   * valid `params._meta.traceparent`. Links this record into the
+   * caller's distributed trace; absent on untraced calls.
+   */
+  traceId?: string;
+  /** This server's child span id for the call (see trace-context.ts). */
+  spanId?: string;
+  /** The caller's span id the child hangs under. */
+  parentSpanId?: string;
+  /**
+   * The caller's sampled flag. `false` still audits — the flag
+   * marks the trace, it does not switch this log off.
+   */
+  sampled?: boolean;
+  /**
+   * `INVALID_TRACE_CONTEXT` when the caller sent a malformed trace
+   * context: the request still ran (W3C ignore-invalid), and the
+   * break is named here instead of dropped silently.
+   */
+  traceContextError?: string;
+  /** True when the caller's tracestate was truncated to W3C ceilings. */
+  tracestateTruncated?: boolean;
   /** Wall-clock duration of the call in milliseconds (>= 0). */
   durationMs: number;
   /** Named wire/domain error code; present only on failure. */

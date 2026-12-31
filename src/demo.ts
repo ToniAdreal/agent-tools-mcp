@@ -13,7 +13,9 @@
  * bearer authorization on a second, OAuth-configured instance
  * (metadata, 401 challenge, insufficient scope, scoped call) ->
  * tool annotations through the client policy gate (read-only
- * auto-allow, destructive approval, undeclared tool untrusted).
+ * auto-allow, destructive approval, undeclared tool untrusted) ->
+ * W3C trace context propagation (child span in progress, result,
+ * and audit; malformed context named, request still runs).
  * The demo client
  * declares all three client
  * capabilities, answers the server-initiated requests in-process,
@@ -417,3 +419,32 @@ console.log(
 console.log(
   `authorize task.advance with approval: allowed=${(await authorizeToolCall(advance, {}, () => true)).allowed}`,
 );
+
+send("escrow.quote inside a caller trace (W3C traceparent in _meta)", {
+  jsonrpc: "2.0",
+  id: 28,
+  method: "tools/call",
+  params: {
+    name: "escrow.quote",
+    apiKey: "demo-key",
+    arguments: { amountCents: 10000 },
+    _meta: {
+      progressToken: "quote-traced",
+      traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+      tracestate: "vendor-a=abc",
+    },
+  },
+});
+send("escrow.quote with a malformed traceparent (named, still runs)", {
+  jsonrpc: "2.0",
+  id: 29,
+  method: "tools/call",
+  params: {
+    name: "escrow.quote",
+    apiKey: "demo-key",
+    arguments: { amountCents: 10000 },
+    _meta: { traceparent: "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" },
+  },
+});
+console.log("\n> trace audit records (traceId/spanId link the call into the caller trace)");
+for (const entry of server.auditEntries().slice(-2)) console.log(JSON.stringify(entry));

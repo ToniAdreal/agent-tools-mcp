@@ -255,6 +255,12 @@ import {
   type ToolAnnotations,
 } from "./tool-policy.js";
 import {
+  childTraceContext,
+  extractTraceContext,
+  traceMeta,
+  type ChildTraceContext,
+} from "./trace-context.js";
+import {
   TaskRegistry,
   TaskRegistryFullError,
   parseTaskAugmentation,
@@ -367,6 +373,17 @@ export interface ToolCallContext {
   requestId: JsonRpcId;
   /** The client's progress token, when it sent one. */
   progressToken?: ProgressToken;
+  /**
+   * The child span minted for this call when the client sent a
+   * valid W3C trace context (`params._meta.traceparent`): same
+   * trace id, this server's span id, sampled flag inherited.
+   * Progress and log notifications from this call already carry
+   * its `traceparent`; a handler making downstream calls should
+   * propagate `traceparent` (and `tracestate`) onward. Absent on
+   * untraced calls and when the sent context was malformed (named
+   * `INVALID_TRACE_CONTEXT` in the audit record instead).
+   */
+  traceContext?: ChildTraceContext;
   /**
    * Send `notifications/progress` for this call. Returns false
    * when there is no token, no notification sink, or the update
@@ -663,11 +680,12 @@ function rpcError(
   return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } });
 }
 
-function toolSuccess(payload: unknown): unknown {
+function toolSuccess(payload: unknown, meta?: Record<string, unknown>): unknown {
   return {
     content: [{ type: "text", text: JSON.stringify(payload) }],
     structuredContent: payload,
     isError: false,
+    ...(meta !== undefined ? { _meta: meta } : {}),
   };
 }
 
@@ -675,6 +693,7 @@ function toolError(
   code: string,
   message: string,
   extra: { violations?: unknown; truncated?: boolean } = {},
+  meta?: Record<string, unknown>,
 ): unknown {
   return {
     content: [{ type: "text", text: `${code}: ${message}` }],
@@ -688,6 +707,7 @@ function toolError(
       },
     },
     isError: true,
+    ...(meta !== undefined ? { _meta: meta } : {}),
   };
 }
 
@@ -796,6 +816,8 @@ interface TaskRuntime {
   controller: AbortController;
   finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string;
   progressToken?: ProgressToken;
+  /** Trace `_meta` stamped on the settled task result, when traced. */
+  traceMeta?: Record<string, unknown>;
   finalized: boolean;
 }
 
@@ -1449,11 +1471,47 @@ export class McpServer {
    * record and returns the response; every exit path must go through
    * it so no attempt escapes the log.
    */
+  /**
+   * Resolve one call's W3C trace propagation: a valid incoming
+   * context mints a child span (audit fields + result/notification
+   * `_meta`); a malformed one names `INVALID_TRACE_CONTEXT` in
+   * both places and the request still runs; no context, no trace
+   * fields at all. Runs before auth and rate limiting and grants
+   * nothing — rejected calls audit with their trace ids.
+   */
+  private tracePropagation(params: unknown): {
+    audit: Partial<ToolCallAuditRecord>;
+    meta?: Record<string, unknown>;
+    child?: ChildTraceContext;
+  } {
+    const extraction = extractTraceContext(params);
+    if (extraction.kind === "none") return { audit: {} };
+    if (extraction.kind === "invalid") {
+      return {
+        audit: { traceContextError: extraction.code },
+        meta: { traceContextError: extraction.code, traceContextErrorReason: extraction.reason },
+      };
+    }
+    const child = childTraceContext(extraction.context);
+    return {
+      audit: {
+        traceId: child.traceId,
+        spanId: child.spanId,
+        parentSpanId: child.parentSpanId,
+        sampled: child.sampled,
+        ...(child.tracestateTruncated ? { tracestateTruncated: true } : {}),
+      },
+      meta: traceMeta(child),
+      child,
+    };
+  }
+
   private beginAudited(
     params: unknown,
     action: AuditAction,
     target: string,
     argsForHash: unknown,
+    traceAudit: Partial<ToolCallAuditRecord> = {},
   ): {
     keyFingerprint: string;
     finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string;
@@ -1488,6 +1546,7 @@ export class McpServer {
         argsHash,
         outcome,
         ...authInfo,
+        ...traceAudit,
         durationMs: Math.max(0, this.now() - startedAtMs),
         ...(errorCode !== undefined ? { errorCode } : {}),
       });
@@ -2360,20 +2419,22 @@ export class McpServer {
     }
     const id: JsonRpcId =
       typeof parsed.id === "string" || typeof parsed.id === "number" ? parsed.id : null;
+    const trace = this.tracePropagation(parsed.params);
     if (progress.token !== undefined) {
-      this.notifications.notifyProgress(progress.token, {
-        progress: 0,
-        total: 2,
-        message: "waiting for user input",
-      });
+      this.notifications.notifyProgress(
+        progress.token,
+        { progress: 0, total: 2, message: "waiting for user input" },
+        trace.meta,
+      );
     }
     // Field names only: what is missing is operational metadata,
     // the values the user is about to type are not logged.
-    this.notifications.notifyLog("info", "elicitation", {
-      event: "elicitation_wait",
-      tool: "task.create",
-      missing: [...missing],
-    });
+    this.notifications.notifyLog(
+      "info",
+      "elicitation",
+      { event: "elicitation_wait", tool: "task.create", missing: [...missing] },
+      trace.meta,
+    );
     let elicited: ElicitationResult;
     try {
       elicited = await this.elicit(
@@ -2384,14 +2445,28 @@ export class McpServer {
       const code = err instanceof ClientCapabilityError ? err.code : "ELICITATION_FAILED";
       const message = err instanceof Error ? err.message : "elicitation failed";
       if (progress.token !== undefined) this.notifications.finishProgress(progress.token);
-      return result(id, toolError(code, message));
+      return result(id, toolError(code, message, {}, trace.meta));
     }
     if (elicited.action !== "accept") {
       const code = elicited.action === "decline" ? "ELICITATION_DECLINED" : "ELICITATION_CANCELLED";
-      const { finish } = this.beginAudited(parsed.params, "TOOL_CALL", "task.create", args);
+      const { finish } = this.beginAudited(
+        parsed.params,
+        "TOOL_CALL",
+        "task.create",
+        args,
+        trace.audit,
+      );
       if (progress.token !== undefined) this.notifications.finishProgress(progress.token);
       return finish(
-        result(id, toolError(code, `user ${elicited.action}d the elicitation; task.create did not run`)),
+        result(
+          id,
+          toolError(
+            code,
+            `user ${elicited.action}d the elicitation; task.create did not run`,
+            {},
+            trace.meta,
+          ),
+        ),
         "TOOL_EXECUTION_FAILED",
         code,
       );
@@ -2400,7 +2475,13 @@ export class McpServer {
       // Cancelled while waiting: the tool never executes and no
       // response is sent. The attempt is audited; the client's
       // cancellation reason is not stored.
-      const { finish } = this.beginAudited(parsed.params, "TOOL_CALL", "task.create", args);
+      const { finish } = this.beginAudited(
+        parsed.params,
+        "TOOL_CALL",
+        "task.create",
+        args,
+        trace.audit,
+      );
       finish("", "TOOL_EXECUTION_FAILED", "REQUEST_CANCELLED");
       if (progress.token !== undefined) this.notifications.finishProgress(progress.token);
       return null;
@@ -2631,16 +2712,18 @@ export class McpServer {
     toolName: string,
     progressToken: ProgressToken | undefined,
     controller: AbortController,
+    trace?: { meta?: Record<string, unknown>; child?: ChildTraceContext },
   ): ToolCallContext {
     return {
       requestId: id,
       ...(progressToken !== undefined ? { progressToken } : {}),
+      ...(trace?.child !== undefined ? { traceContext: trace.child } : {}),
       reportProgress: (update) =>
         progressToken === undefined
           ? false
-          : this.notifications.notifyProgress(progressToken, update),
+          : this.notifications.notifyProgress(progressToken, update, trace?.meta),
       log: (level, data, logger) =>
-        this.notifications.notifyLog(level, logger ?? toolName, data),
+        this.notifications.notifyLog(level, logger ?? toolName, data, trace?.meta),
       isCancelled: () =>
         controller.signal.aborted ||
         (id !== null && this.requestTracker.isCancelled(id)),
@@ -2801,6 +2884,7 @@ export class McpServer {
   private mapToolError(
     err: unknown,
     toolName: string,
+    meta?: Record<string, unknown>,
   ): {
     auditOutcome: ToolCallOutcome;
     errorCode: string;
@@ -2841,10 +2925,12 @@ export class McpServer {
         errorCode: err.code,
         outcome: {
           kind: "result",
-          value: toolError(err.code, err.message, {
-            violations: err.violations,
-            truncated: err.truncated,
-          }),
+          value: toolError(
+            err.code,
+            err.message,
+            { violations: err.violations, truncated: err.truncated },
+            meta,
+          ),
         },
         log: { level: "error", code: err.code },
       };
@@ -2853,7 +2939,7 @@ export class McpServer {
       return {
         auditOutcome: "TOOL_EXECUTION_FAILED",
         errorCode: err.code,
-        outcome: { kind: "result", value: toolError(err.code, err.message) },
+        outcome: { kind: "result", value: toolError(err.code, err.message, {}, meta) },
         log: { level: "error", code: err.code },
       };
     }
@@ -2861,7 +2947,7 @@ export class McpServer {
       return {
         auditOutcome: "TOOL_EXECUTION_FAILED",
         errorCode: coded,
-        outcome: { kind: "result", value: toolError(coded, err.message) },
+        outcome: { kind: "result", value: toolError(coded, err.message, {}, meta) },
         log: { level: "error", code: coded },
       };
     }
@@ -2881,13 +2967,18 @@ export class McpServer {
   }
 
   /** Emit the structured failure log for a mapped tool error, when it has one. */
-  private logToolFailure(toolName: string, mapped: ReturnType<McpServer["mapToolError"]>): void {
+  private logToolFailure(
+    toolName: string,
+    mapped: ReturnType<McpServer["mapToolError"]>,
+    meta?: Record<string, unknown>,
+  ): void {
     if (mapped.log === undefined) return;
-    this.notifications.notifyLog(mapped.log.level, "tools/call", {
-      event: "tool_execution_failed",
-      tool: toolName,
-      code: mapped.log.code,
-    });
+    this.notifications.notifyLog(
+      mapped.log.level,
+      "tools/call",
+      { event: "tool_execution_failed", tool: toolName, code: mapped.log.code },
+      meta,
+    );
   }
 
   /** Render a mapped failure outcome as this request's response line. */
@@ -2912,38 +3003,44 @@ export class McpServer {
     isBuiltIn: boolean,
     progressToken: ProgressToken | undefined,
     value: unknown,
+    meta?: Record<string, unknown>,
   ): void {
     try {
       this.assertOutputConforms(toolName, value);
     } catch (err) {
-      this.settleTaskFailure(taskId, toolName, err);
+      this.settleTaskFailure(taskId, toolName, err, meta);
       return;
     }
     this.sweepExpiredTasks();
     const settled = this.taskRegistry.settle(taskId, "completed", {
       kind: "result",
-      value: toolSuccess(value),
+      value: toolSuccess(value, meta),
     });
     if (settled === undefined) return; // cancelled/expired: discarded + counted
     if (progressToken !== undefined && isBuiltIn) {
-      this.notifications.notifyProgress(progressToken, {
-        progress: 2,
-        total: 2,
-        message: `completed ${toolName}`,
-      });
+      this.notifications.notifyProgress(
+        progressToken,
+        { progress: 2, total: 2, message: `completed ${toolName}` },
+        meta,
+      );
     }
     this.notifications.notifyTaskStatus(settled);
     this.finalizeTaskRuntime(taskId, "SUCCESS");
   }
 
   /** Settle a task whose handler threw; the failure outcome is stored for replay. */
-  private settleTaskFailure(taskId: string, toolName: string, err: unknown): void {
+  private settleTaskFailure(
+    taskId: string,
+    toolName: string,
+    err: unknown,
+    meta?: Record<string, unknown>,
+  ): void {
     this.sweepExpiredTasks();
-    const mapped = this.mapToolError(err, toolName);
+    const mapped = this.mapToolError(err, toolName, meta);
     const message = err instanceof Error ? err.message : "internal error";
     const settled = this.taskRegistry.settle(taskId, "failed", mapped.outcome, message);
     if (settled === undefined) return; // cancelled/expired: discarded + counted
-    this.logToolFailure(toolName, mapped);
+    this.logToolFailure(toolName, mapped, meta);
     this.notifications.notifyTaskStatus(settled);
     this.finalizeTaskRuntime(taskId, mapped.auditOutcome, mapped.errorCode);
   }
@@ -2951,11 +3048,13 @@ export class McpServer {
   private callTool(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
     const toolName =
       isRecord(params) && typeof params.name === "string" ? params.name : "(missing)";
+    const trace = this.tracePropagation(params);
     const { keyFingerprint, finish, noteAuth } = this.beginAudited(
       params,
       "TOOL_CALL",
       toolName,
       isRecord(params) ? (params.arguments ?? null) : null,
+      trace.audit,
     );
 
     if (!isRecord(params) || typeof params.name !== "string") {
@@ -3059,30 +3158,35 @@ export class McpServer {
         controller,
         finish,
         ...(progressToken !== undefined ? { progressToken } : {}),
+        ...(trace.meta !== undefined ? { traceMeta: trace.meta } : {}),
         finalized: false,
       });
-      const context = this.toolContext(id, toolName, progressToken, controller);
+      const context = this.toolContext(id, toolName, progressToken, controller, trace);
       // Built-in tools report executing/completed stages on a 0..2
       // scale; for a task the completed stage lands at settle time,
       // and the progress token stays live for the task's whole life.
       if (progressToken !== undefined && isBuiltIn) {
-        this.notifications.notifyProgress(progressToken, {
-          progress: 1,
-          total: 2,
-          message: `executing ${params.name}`,
-        });
+        this.notifications.notifyProgress(
+          progressToken,
+          { progress: 1, total: 2, message: `executing ${params.name}` },
+          trace.meta,
+        );
       }
       const name = params.name;
       void Promise.resolve()
         .then(() => this.runTool(name, args, context, true))
         .then(
-          (value) => this.settleTaskSuccess(task.taskId, name, isBuiltIn, progressToken, value),
-          (err: unknown) => this.settleTaskFailure(task.taskId, name, err),
+          (value) =>
+            this.settleTaskSuccess(task.taskId, name, isBuiltIn, progressToken, value, trace.meta),
+          (err: unknown) => this.settleTaskFailure(task.taskId, name, err, trace.meta),
         );
       // The audit record is appended when the task settles, is
       // cancelled, or expires — not here, where the outcome is
       // not yet known.
-      return result(id, { task });
+      return result(id, {
+        task,
+        ...(trace.meta !== undefined ? { _meta: trace.meta } : {}),
+      });
     }
 
     if (definition !== undefined && taskSupport === "required") {
@@ -3102,32 +3206,32 @@ export class McpServer {
     const controller = new AbortController();
     const abortKey = id !== null ? `${typeof id}:${String(id)}` : undefined;
     if (abortKey !== undefined) this.requestAbortControllers.set(abortKey, controller);
-    const context = this.toolContext(id, toolName, progressToken, controller);
+    const context = this.toolContext(id, toolName, progressToken, controller, trace);
     // Built-in tools report executing/completed stages on a 0..2
     // scale (0 is the elicitation wait in handleLineAsync, when it
     // happens). Custom handlers own their scale through the call
     // context, so the server sends no stages for them.
     if (progressToken !== undefined && isBuiltIn) {
-      this.notifications.notifyProgress(progressToken, {
-        progress: 1,
-        total: 2,
-        message: `executing ${params.name}`,
-      });
+      this.notifications.notifyProgress(
+        progressToken,
+        { progress: 1, total: 2, message: `executing ${params.name}` },
+        trace.meta,
+      );
     }
     try {
       const value = this.runTool(params.name, args, context, false);
       this.assertOutputConforms(params.name, value);
       if (progressToken !== undefined && isBuiltIn) {
-        this.notifications.notifyProgress(progressToken, {
-          progress: 2,
-          total: 2,
-          message: `completed ${params.name}`,
-        });
+        this.notifications.notifyProgress(
+          progressToken,
+          { progress: 2, total: 2, message: `completed ${params.name}` },
+          trace.meta,
+        );
       }
-      return finish(result(id, toolSuccess(value)), "SUCCESS");
+      return finish(result(id, toolSuccess(value, trace.meta)), "SUCCESS");
     } catch (err) {
-      const mapped = this.mapToolError(err, toolName);
-      this.logToolFailure(toolName, mapped);
+      const mapped = this.mapToolError(err, toolName, trace.meta);
+      this.logToolFailure(toolName, mapped, trace.meta);
       return finish(this.failureResponse(id, mapped.outcome), mapped.auditOutcome, mapped.errorCode);
     } finally {
       if (abortKey !== undefined) this.requestAbortControllers.delete(abortKey);
