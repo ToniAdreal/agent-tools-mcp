@@ -138,6 +138,30 @@ export interface ToolCallAuditRecord {
   traceContextError?: string;
   /** True when the caller's tracestate was truncated to W3C ceilings. */
   tracestateTruncated?: boolean;
+  /**
+   * `sha256:<first 16 hex>` of the call's idempotency key, when it
+   * carried one (`params._meta.idempotencyKey`). The key itself is
+   * never recorded.
+   */
+  idempotencyKeyFingerprint?: string;
+  /**
+   * What the idempotency layer did with this call: `executed` (first
+   * attempt, result recorded), `replayed` (recorded result returned,
+   * tool not re-run), `reuse_rejected` / `in_flight_rejected` /
+   * `store_full_rejected` (refused by name), or `released` (attempt
+   * failed or was blocked, key freed for a later retry).
+   */
+  idempotencyStatus?:
+    | "executed"
+    | "replayed"
+    | "reuse_rejected"
+    | "in_flight_rejected"
+    | "store_full_rejected"
+    | "released";
+  /** True when this call replaced an expired record under its key. */
+  idempotencyExpiredPrior?: boolean;
+  /** Completed records evicted to admit this call's key at capacity. */
+  idempotencyEvicted?: number;
   /** Wall-clock duration of the call in milliseconds (>= 0). */
   durationMs: number;
   /** Named wire/domain error code; present only on failure. */

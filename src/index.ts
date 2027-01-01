@@ -21,6 +21,9 @@ import { McpServer } from "./server.js";
 
 export {
   COMPLETION_MAX_VALUES,
+  IDEMPOTENCY_IN_FLIGHT_CODE,
+  IDEMPOTENCY_KEY_REUSE_CODE,
+  IDEMPOTENCY_STORE_FULL_CODE,
   INSUFFICIENT_SCOPE_CODE,
   LOGGING_UNAVAILABLE_CODE,
   TASK_CANCELLED_CODE,
@@ -260,6 +263,26 @@ export {
   traceMeta,
 } from "./trace-context.js";
 export type { ChildTraceContext, TraceContext, TraceExtraction } from "./trace-context.js";
+export {
+  DEFAULT_IDEMPOTENCY_TTL_MS,
+  DEFAULT_MAX_IDEMPOTENCY_KEYS,
+  IDEMPOTENCY_IN_FLIGHT,
+  IDEMPOTENCY_KEY_MAX_LENGTH,
+  IDEMPOTENCY_KEY_REUSE,
+  IDEMPOTENCY_STORE_FULL,
+  INVALID_IDEMPOTENCY_KEY,
+  IdempotencyStore,
+  MAX_IDEMPOTENCY_KEYS,
+  MAX_IDEMPOTENCY_TTL_MS,
+  fingerprintIdempotencyKey,
+  hasIdempotencyKey,
+  parseIdempotencyKey,
+} from "./idempotency.js";
+export type {
+  IdempotencyDecision,
+  IdempotencyStats,
+  IdempotencyStoreOptions,
+} from "./idempotency.js";
 export { AgentToolsEngine, EngineError, TASK_EVENTS, allowedEventsForState } from "./engine.js";
 export type { Task, TaskState, TaskEvent, EscrowQuote, SettlementStatus } from "./engine.js";
 

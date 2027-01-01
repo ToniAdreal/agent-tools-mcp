@@ -118,6 +118,18 @@
  * an `outputSchema` keep the previous unchecked behaviour, and error
  * results (`isError: true`) are exempt: the schema describes success.
  *
+ * Idempotency keys (see `idempotency.ts`): a `tools/call` carrying
+ * `params._meta.idempotencyKey` records its first successful result
+ * under the key, scoped to the authenticated caller and the tool.
+ * A retry with the same key and arguments replays the recorded
+ * result (marked in `_meta`) instead of re-executing side effects;
+ * the same key with different arguments, a retry while the first
+ * attempt is still running, and a store full of in-flight keys are
+ * each refused by name. Failures release the key. Records expire
+ * after a TTL and the store is capacity-bounded with counted
+ * eviction. The store is process memory, not a distributed
+ * exactly-once guarantee.
+ *
  * `completion/complete` prefix-completes prompt arguments and resource
  * template variables from declared candidate sets and existing
  * resource URI segments, capped with a `hasMore` flag.
@@ -261,6 +273,17 @@ import {
   type ChildTraceContext,
 } from "./trace-context.js";
 import {
+  IDEMPOTENCY_IN_FLIGHT,
+  IDEMPOTENCY_KEY_REUSE,
+  IDEMPOTENCY_STORE_FULL,
+  INVALID_IDEMPOTENCY_KEY,
+  IdempotencyStore,
+  fingerprintIdempotencyKey,
+  hasIdempotencyKey,
+  parseIdempotencyKey,
+  type IdempotencyStats,
+} from "./idempotency.js";
+import {
   TaskRegistry,
   TaskRegistryFullError,
   parseTaskAugmentation,
@@ -303,6 +326,15 @@ export const TASK_CANCELLED_CODE = -32010;
 
 /** JSON-RPC code when the bounded task registry holds only unexpired tasks. */
 export const TASK_REGISTRY_FULL_CODE = -32011;
+
+/** JSON-RPC code when an idempotency key is reused with different arguments. */
+export const IDEMPOTENCY_KEY_REUSE_CODE = -32013;
+
+/** JSON-RPC code when a retry arrives while the first attempt still runs. */
+export const IDEMPOTENCY_IN_FLIGHT_CODE = -32014;
+
+/** JSON-RPC code when the idempotency store holds only in-flight keys. */
+export const IDEMPOTENCY_STORE_FULL_CODE = -32015;
 
 /** JSON-RPC code when a genuine bearer token lacks a tool's required scope (HTTP 403). */
 export const INSUFFICIENT_SCOPE_CODE = -32012;
@@ -384,6 +416,14 @@ export interface ToolCallContext {
    * `INVALID_TRACE_CONTEXT` in the audit record instead).
    */
   traceContext?: ChildTraceContext;
+  /**
+   * The client's idempotency key for this call
+   * (`params._meta.idempotencyKey`), when it sent one. The handler
+   * only ever runs for the first attempt under a key — retries
+   * replay the recorded result — so a handler making downstream
+   * calls may forward the key to extend the same deduplication.
+   */
+  idempotencyKey?: string;
   /**
    * Send `notifications/progress` for this call. Returns false
    * when there is no token, no notification sink, or the update
@@ -809,6 +849,18 @@ export interface McpServerOptions {
   taskPollIntervalMs?: number;
   /** Bound on retained task records. Default 1000. */
   maxTasks?: number;
+  /**
+   * Retention of a completed idempotency record, from completion
+   * (milliseconds; a retry at or past the deadline re-executes).
+   * Default 86400000 (24 hours), ceiling 7 days.
+   */
+  idempotencyTtlMs?: number;
+  /**
+   * Bound on retained idempotency records (in-flight + completed);
+   * admitting a new key past it evicts the oldest completed record.
+   * Default 1000.
+   */
+  maxIdempotencyKeys?: number;
 }
 
 /** Runtime wiring for one working task, finalized exactly once. */
@@ -846,6 +898,7 @@ export class McpServer {
     arguments: p.arguments.map((a) => ({ ...a })),
   }));
   private readonly taskRegistry: TaskRegistry;
+  private readonly idempotencyStore: IdempotencyStore;
   private readonly taskRuntimes = new Map<string, TaskRuntime>();
   private readonly requestAbortControllers = new Map<string, AbortController>();
   private readonly customTools = new Map<string, CustomToolHandler>();
@@ -879,6 +932,13 @@ export class McpServer {
         ? { pollIntervalMs: options.taskPollIntervalMs }
         : {}),
       ...(options.maxTasks !== undefined ? { maxTasks: options.maxTasks } : {}),
+    });
+    this.idempotencyStore = new IdempotencyStore({
+      now: this.now,
+      ...(options.idempotencyTtlMs !== undefined ? { ttlMs: options.idempotencyTtlMs } : {}),
+      ...(options.maxIdempotencyKeys !== undefined
+        ? { maxKeys: options.maxIdempotencyKeys }
+        : {}),
     });
     this.notifications = new NotificationHub(
       options.clientNotification,
@@ -939,6 +999,14 @@ export class McpServer {
    */
   replayNotifications(lastEventId: unknown): StoredServerEvent[] {
     return this.notifications.replayAfter(lastEventId);
+  }
+
+  /**
+   * Idempotency counters (retained by state, replayed, refused by
+   * kind, expired, evicted). Reading them enforces lazy TTL expiry.
+   */
+  idempotencyStats(): IdempotencyStats {
+    return this.idempotencyStore.stats();
   }
 
   /** Cancellation counters (in-flight / cancelled / ignored). */
@@ -1521,6 +1589,8 @@ export class McpServer {
       scopes?: string[];
       scopeDecision?: "granted" | "insufficient";
     }) => void;
+    noteIdempotency: (info: Partial<ToolCallAuditRecord>) => void;
+    callerScope: () => string;
   } {
     const startedAtMs = this.now();
     let keyFingerprint = fingerprintApiKey(isRecord(params) ? params.apiKey : undefined);
@@ -1537,6 +1607,17 @@ export class McpServer {
         keyFingerprint = fingerprintApiKey(`oauth:${info.principal}`);
       }
     };
+    let idempotencyInfo: Partial<ToolCallAuditRecord> = {};
+    const noteIdempotency = (info: Partial<ToolCallAuditRecord>): void => {
+      idempotencyInfo = { ...idempotencyInfo, ...info };
+    };
+    // The authenticated caller an idempotency key is scoped to:
+    // the OAuth principal when a bearer token authenticated, else
+    // the API-key fingerprint. Only meaningful after auth succeeds.
+    const callerScope = (): string =>
+      authInfo.principal !== undefined
+        ? `oauth-bearer:${fingerprintApiKey(`oauth:${authInfo.principal}`)}`
+        : `api-key:${keyFingerprint}`;
     const finish = (response: string, outcome: ToolCallOutcome, errorCode?: string): string => {
       this.auditLog.append({
         at: new Date(startedAtMs).toISOString(),
@@ -1547,6 +1628,7 @@ export class McpServer {
         outcome,
         ...authInfo,
         ...traceAudit,
+        ...idempotencyInfo,
         durationMs: Math.max(0, this.now() - startedAtMs),
         ...(errorCode !== undefined ? { errorCode } : {}),
       });
@@ -1560,7 +1642,7 @@ export class McpServer {
       }
       return response;
     };
-    return { keyFingerprint, finish, noteAuth };
+    return { keyFingerprint, finish, noteAuth, noteIdempotency, callerScope };
   }
 
   /**
@@ -1585,6 +1667,37 @@ export class McpServer {
       }) => void;
     } = {},
   ): string | null {
+    const authenticated = this.authenticate(id, params, keyFingerprint, finish, auth);
+    if ("blocked" in authenticated) return authenticated.blocked;
+    return this.rateLimitBlocked(id, authenticated.bucketKey, finish);
+  }
+
+  /**
+   * Authenticate one guarded call (bearer token when presented,
+   * else the per-call API key), without touching the rate limiter.
+   * Returns the blocking error response, or the rate-limit bucket
+   * key for the authenticated credential. Split from the rate
+   * limit so a keyed `tools/call` can authenticate, consult the
+   * idempotency store, and only spend execution quota when the
+   * tool will actually run — a replay must not be rate-limited
+   * out of the result it already paid for.
+   */
+  private authenticate(
+    id: JsonRpcId,
+    params: unknown,
+    keyFingerprint: string,
+    finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string,
+    auth: {
+      context?: RequestAuthContext | undefined;
+      requiredScopes?: readonly string[];
+      noteAuth?: (info: {
+        authMethod: "api-key" | "oauth-bearer";
+        principal?: string;
+        scopes?: string[];
+        scopeDecision?: "granted" | "insufficient";
+      }) => void;
+    } = {},
+  ): { blocked: string } | { bucketKey: string } {
     let bucketKey = keyFingerprint;
     const authorization = auth.context?.authorization;
     if (authorization !== undefined) {
@@ -1593,7 +1706,7 @@ export class McpServer {
       // token ride on a second credential.
       if (this.oauth === null) {
         auth.noteAuth?.({ authMethod: "oauth-bearer" });
-        return finish(
+        return { blocked: finish(
           rpcError(
             id,
             -32001,
@@ -1603,7 +1716,7 @@ export class McpServer {
           ),
           "AUTH_FAILED",
           "OAUTH_NOT_CONFIGURED",
-        );
+        ) };
       }
       const requiredScopes = auth.requiredScopes ?? [];
       const decision = this.oauth.authorize(authorization, requiredScopes);
@@ -1616,7 +1729,7 @@ export class McpServer {
             ? { scopeDecision: "insufficient" as const }
             : {}),
         });
-        return finish(
+        return { blocked: finish(
           rpcError(
             id,
             decision.status === 403 ? INSUFFICIENT_SCOPE_CODE : -32001,
@@ -1632,7 +1745,7 @@ export class McpServer {
           ),
           "AUTH_FAILED",
           decision.code,
-        );
+        ) };
       }
       auth.noteAuth?.({
         authMethod: "oauth-bearer",
@@ -1643,16 +1756,25 @@ export class McpServer {
       bucketKey = fingerprintApiKey(`oauth:${decision.principal}`);
     } else {
       if (!verifyApiKey(this.apiKey, isRecord(params) ? params.apiKey : undefined)) {
-        return finish(
+        return { blocked: finish(
           rpcError(id, -32001, "UNAUTHORIZED", "missing or incorrect API key", {
             category: "AUTH_FAILED",
           }),
           "AUTH_FAILED",
           "UNAUTHORIZED",
-        );
+        ) };
       }
       auth.noteAuth?.({ authMethod: "api-key" });
     }
+    return { bucketKey };
+  }
+
+  /** Spend one rate-limit token, or return the blocking response. */
+  private rateLimitBlocked(
+    id: JsonRpcId,
+    bucketKey: string,
+    finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string,
+  ): string | null {
     if (this.rateLimiter !== null) {
       const decision = this.rateLimiter.tryAcquire(bucketKey);
       if (!decision.allowed) {
@@ -2713,11 +2835,13 @@ export class McpServer {
     progressToken: ProgressToken | undefined,
     controller: AbortController,
     trace?: { meta?: Record<string, unknown>; child?: ChildTraceContext },
+    idempotencyKey?: string,
   ): ToolCallContext {
     return {
       requestId: id,
       ...(progressToken !== undefined ? { progressToken } : {}),
       ...(trace?.child !== undefined ? { traceContext: trace.child } : {}),
+      ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
       reportProgress: (update) =>
         progressToken === undefined
           ? false
@@ -3049,13 +3173,14 @@ export class McpServer {
     const toolName =
       isRecord(params) && typeof params.name === "string" ? params.name : "(missing)";
     const trace = this.tracePropagation(params);
-    const { keyFingerprint, finish, noteAuth } = this.beginAudited(
-      params,
-      "TOOL_CALL",
-      toolName,
-      isRecord(params) ? (params.arguments ?? null) : null,
-      trace.audit,
-    );
+    const { keyFingerprint, finish, noteAuth, noteIdempotency, callerScope } =
+      this.beginAudited(
+        params,
+        "TOOL_CALL",
+        toolName,
+        isRecord(params) ? (params.arguments ?? null) : null,
+        trace.audit,
+      );
 
     if (!isRecord(params) || typeof params.name !== "string") {
       return finish(
@@ -3066,17 +3191,35 @@ export class McpServer {
         "INVALID_PARAMS",
       );
     }
-    // The tool's declared scopes gate the bearer path before
+    // The tool's declared scopes gate the bearer token before
     // anything runs; an unknown tool requires none, so a genuine
     // token still reaches the UNKNOWN_TOOL verdict below.
     const requiredScopes =
       this.tools.find((tool) => tool.name === params.name)?.requiredScopes ?? [];
-    const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish, {
-      context: authContext,
-      requiredScopes,
-      noteAuth,
-    });
-    if (blocked !== null) return blocked;
+    // A keyed call authenticates first and consults the idempotency
+    // store before spending rate-limit quota: a replay, a reuse
+    // refusal, and an in-flight refusal execute nothing, so they
+    // must not consume the execution budget (and a replay must not
+    // be rate-limited away from its recorded result). An unkeyed
+    // call keeps the original auth-then-rate-limit order.
+    const keyed = hasIdempotencyKey(params);
+    let bucketKey: string | undefined;
+    if (keyed) {
+      const authenticated = this.authenticate(id, params, keyFingerprint, finish, {
+        context: authContext,
+        requiredScopes,
+        noteAuth,
+      });
+      if ("blocked" in authenticated) return authenticated.blocked;
+      bucketKey = authenticated.bucketKey;
+    } else {
+      const blocked = this.authAndRateLimit(id, params, keyFingerprint, finish, {
+        context: authContext,
+        requiredScopes,
+        noteAuth,
+      });
+      if (blocked !== null) return blocked;
+    }
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!isRecord(args)) {
       return finish(
@@ -3107,42 +3250,195 @@ export class McpServer {
         "INVALID_PARAMS",
       );
     }
+    const idempotency = parseIdempotencyKey(params);
+    if ("error" in idempotency) {
+      // A malformed key is named, never silently ignored: running
+      // the call would execute work the client believed was
+      // deduplicated.
+      noteIdempotency({ idempotencyStatus: "released" });
+      return finish(
+        rpcError(id, -32602, INVALID_IDEMPOTENCY_KEY, idempotency.error, {
+          category: "INVALID_ARGUMENTS",
+        }),
+        "INVALID_ARGUMENTS",
+        INVALID_IDEMPOTENCY_KEY,
+      );
+    }
     const progressToken = progress.token;
     const isBuiltIn = TOOLS.some((tool) => tool.name === params.name);
     const definition = this.tools.find((tool) => tool.name === params.name);
     const taskSupport: TaskSupport = definition?.execution?.taskSupport ?? "forbidden";
 
-    if (augmentation.task !== undefined) {
-      // Task-augmented execution: validate the declaration before
-      // creating anything, so a refused call leaves no handle.
-      if (definition === undefined) {
-        return finish(
-          rpcError(id, -32002, "UNKNOWN_TOOL", `unknown tool: ${params.name}`, {
-            category: "UNKNOWN_TOOL",
-          }),
-          "UNKNOWN_TOOL",
-          "UNKNOWN_TOOL",
-        );
+    // Declaration verdicts come before any idempotency reservation,
+    // so a refused call never records or poisons a key.
+    if (definition === undefined) {
+      return finish(
+        rpcError(id, -32002, "UNKNOWN_TOOL", `unknown tool: ${params.name}`, {
+          category: "UNKNOWN_TOOL",
+        }),
+        "UNKNOWN_TOOL",
+        "UNKNOWN_TOOL",
+      );
+    }
+    if (augmentation.task !== undefined && taskSupport === "forbidden") {
+      return finish(
+        rpcError(
+          id,
+          -32602,
+          "TASK_NOT_SUPPORTED",
+          `tool ${params.name} does not support task-augmented execution (execution.taskSupport is forbidden)`,
+          { category: "INVALID_ARGUMENTS" },
+        ),
+        "INVALID_ARGUMENTS",
+        "TASK_NOT_SUPPORTED",
+      );
+    }
+    if (augmentation.task === undefined && taskSupport === "required") {
+      return finish(
+        rpcError(
+          id,
+          -32602,
+          "TASK_REQUIRED",
+          `tool ${params.name} requires task-augmented execution (params.task)`,
+          { category: "INVALID_ARGUMENTS" },
+        ),
+        "INVALID_ARGUMENTS",
+        "TASK_REQUIRED",
+      );
+    }
+
+    // Idempotency verdict. The key is scoped to the authenticated
+    // caller and the tool; the request fingerprint covers the tool,
+    // the arguments, and the execution shape (synchronous vs
+    // task-augmented — the requested task ttl is not part of the
+    // operation, the original handle's ttl stands on replay).
+    // Progress tokens and trace context are per-attempt metadata
+    // and never make a retry a different operation.
+    const idempotencyKey = idempotency.key;
+    const idempotencyScope =
+      idempotencyKey !== undefined ? `${callerScope()}\u0000${params.name}` : undefined;
+    let reservationId: number | undefined;
+    const resultMeta = (replayed: boolean): Record<string, unknown> | undefined => {
+      if (idempotencyKey === undefined) return trace.meta;
+      return {
+        ...(trace.meta ?? {}),
+        idempotencyKeyFingerprint: fingerprintIdempotencyKey(idempotencyKey),
+        idempotencyReplayed: replayed,
+      };
+    };
+    if (idempotencyKey !== undefined && idempotencyScope !== undefined) {
+      noteIdempotency({
+        idempotencyKeyFingerprint: fingerprintIdempotencyKey(idempotencyKey),
+      });
+      const decision = this.idempotencyStore.begin(
+        idempotencyScope,
+        idempotencyKey,
+        hashArguments({
+          tool: params.name,
+          arguments: args,
+          taskAugmented: augmentation.task !== undefined,
+        }),
+      );
+      if (decision.kind === "replay") {
+        noteIdempotency({ idempotencyStatus: "replayed" });
+        if (progressToken !== undefined && isBuiltIn) {
+          this.notifications.notifyProgress(
+            progressToken,
+            { progress: 2, total: 2, message: `completed ${params.name} (idempotent replay)` },
+            trace.meta,
+          );
+        }
+        if (progressToken !== undefined) this.notifications.finishProgress(progressToken);
+        if (decision.taskId !== undefined) {
+          // The recorded result is the task handle: replay the same
+          // task id, with its current status when it is still
+          // retained, so the client keeps polling the one task.
+          this.sweepExpiredTasks();
+          const current = this.taskRegistry.get(decision.taskId);
+          const task =
+            current !== undefined && current !== "expired" ? current : decision.payload;
+          return finish(result(id, { task, _meta: resultMeta(true) }), "SUCCESS");
+        }
+        return finish(result(id, toolSuccess(decision.payload, resultMeta(true))), "SUCCESS");
       }
-      if (taskSupport === "forbidden") {
+      if (decision.kind === "reuse") {
+        noteIdempotency({ idempotencyStatus: "reuse_rejected" });
         return finish(
           rpcError(
             id,
-            -32602,
-            "TASK_NOT_SUPPORTED",
-            `tool ${params.name} does not support task-augmented execution (execution.taskSupport is forbidden)`,
-            { category: "INVALID_ARGUMENTS" },
+            IDEMPOTENCY_KEY_REUSE_CODE,
+            IDEMPOTENCY_KEY_REUSE,
+            `idempotency key was already used for a different ${params.name} call; mint a new key for a new operation`,
+            { category: "TOOL_EXECUTION_FAILED" },
           ),
-          "INVALID_ARGUMENTS",
-          "TASK_NOT_SUPPORTED",
+          "TOOL_EXECUTION_FAILED",
+          IDEMPOTENCY_KEY_REUSE,
         );
       }
+      if (decision.kind === "in_flight") {
+        noteIdempotency({ idempotencyStatus: "in_flight_rejected" });
+        return finish(
+          rpcError(
+            id,
+            IDEMPOTENCY_IN_FLIGHT_CODE,
+            IDEMPOTENCY_IN_FLIGHT,
+            `a ${params.name} call with this idempotency key is still executing; retry after it settles`,
+            { category: "TOOL_EXECUTION_FAILED" },
+          ),
+          "TOOL_EXECUTION_FAILED",
+          IDEMPOTENCY_IN_FLIGHT,
+        );
+      }
+      if (decision.kind === "store_full") {
+        noteIdempotency({ idempotencyStatus: "store_full_rejected" });
+        return finish(
+          rpcError(
+            id,
+            IDEMPOTENCY_STORE_FULL_CODE,
+            IDEMPOTENCY_STORE_FULL,
+            "idempotency store is full of in-flight keys; retry after an in-flight call settles",
+            { category: "TOOL_EXECUTION_FAILED" },
+          ),
+          "TOOL_EXECUTION_FAILED",
+          IDEMPOTENCY_STORE_FULL,
+        );
+      }
+      reservationId = decision.reservationId;
+      noteIdempotency({
+        ...(decision.expiredPrior ? { idempotencyExpiredPrior: true } : {}),
+        ...(decision.evicted > 0 ? { idempotencyEvicted: decision.evicted } : {}),
+      });
+      // Only an executing keyed call spends rate-limit quota. A
+      // rate-limited attempt releases its reservation, so the same
+      // key may execute once quota refills. The audit status is
+      // noted before the check (its finish appends the record) and
+      // overwritten by the execution outcome when quota passes.
+      noteIdempotency({ idempotencyStatus: "released" });
+      const rateBlocked = this.rateLimitBlocked(id, bucketKey as string, finish);
+      if (rateBlocked !== null) {
+        this.idempotencyStore.release(idempotencyScope, idempotencyKey, reservationId);
+        return rateBlocked;
+      }
+    }
+    const releaseReservation = (): void => {
+      if (
+        idempotencyKey !== undefined &&
+        idempotencyScope !== undefined &&
+        reservationId !== undefined
+      ) {
+        this.idempotencyStore.release(idempotencyScope, idempotencyKey, reservationId);
+        noteIdempotency({ idempotencyStatus: "released" });
+      }
+    };
+
+    if (augmentation.task !== undefined) {
       this.sweepExpiredTasks();
       let task: McpTask;
       try {
         task = this.taskRegistry.create(params.name, augmentation.task.ttl);
       } catch (err) {
         if (err instanceof TaskRegistryFullError) {
+          releaseReservation();
           return finish(
             rpcError(id, TASK_REGISTRY_FULL_CODE, err.code, err.message, {
               category: "TOOL_EXECUTION_FAILED",
@@ -3151,17 +3447,43 @@ export class McpServer {
             err.code,
           );
         }
+        releaseReservation();
         throw err;
       }
+      // Bind the key to the issued handle before the handler runs:
+      // a retry from here on replays this task id instead of
+      // starting a second task, whatever the handler's outcome.
+      if (
+        idempotencyKey !== undefined &&
+        idempotencyScope !== undefined &&
+        reservationId !== undefined
+      ) {
+        this.idempotencyStore.complete(
+          idempotencyScope,
+          idempotencyKey,
+          reservationId,
+          task,
+          task.taskId,
+        );
+        noteIdempotency({ idempotencyStatus: "executed" });
+      }
       const controller = new AbortController();
+      const meta = resultMeta(false);
       this.taskRuntimes.set(task.taskId, {
         controller,
         finish,
         ...(progressToken !== undefined ? { progressToken } : {}),
-        ...(trace.meta !== undefined ? { traceMeta: trace.meta } : {}),
+        ...(meta !== undefined ? { traceMeta: meta } : {}),
         finalized: false,
       });
-      const context = this.toolContext(id, toolName, progressToken, controller, trace);
+      const context = this.toolContext(
+        id,
+        toolName,
+        progressToken,
+        controller,
+        trace,
+        idempotencyKey,
+      );
       // Built-in tools report executing/completed stages on a 0..2
       // scale; for a task the completed stage lands at settle time,
       // and the progress token stays live for the task's whole life.
@@ -3177,36 +3499,29 @@ export class McpServer {
         .then(() => this.runTool(name, args, context, true))
         .then(
           (value) =>
-            this.settleTaskSuccess(task.taskId, name, isBuiltIn, progressToken, value, trace.meta),
-          (err: unknown) => this.settleTaskFailure(task.taskId, name, err, trace.meta),
+            this.settleTaskSuccess(task.taskId, name, isBuiltIn, progressToken, value, meta),
+          (err: unknown) => this.settleTaskFailure(task.taskId, name, err, meta),
         );
       // The audit record is appended when the task settles, is
       // cancelled, or expires — not here, where the outcome is
       // not yet known.
       return result(id, {
         task,
-        ...(trace.meta !== undefined ? { _meta: trace.meta } : {}),
+        ...(meta !== undefined ? { _meta: meta } : {}),
       });
-    }
-
-    if (definition !== undefined && taskSupport === "required") {
-      return finish(
-        rpcError(
-          id,
-          -32602,
-          "TASK_REQUIRED",
-          `tool ${params.name} requires task-augmented execution (params.task)`,
-          { category: "INVALID_ARGUMENTS" },
-        ),
-        "INVALID_ARGUMENTS",
-        "TASK_REQUIRED",
-      );
     }
 
     const controller = new AbortController();
     const abortKey = id !== null ? `${typeof id}:${String(id)}` : undefined;
     if (abortKey !== undefined) this.requestAbortControllers.set(abortKey, controller);
-    const context = this.toolContext(id, toolName, progressToken, controller, trace);
+    const context = this.toolContext(
+      id,
+      toolName,
+      progressToken,
+      controller,
+      trace,
+      idempotencyKey,
+    );
     // Built-in tools report executing/completed stages on a 0..2
     // scale (0 is the elicitation wait in handleLineAsync, when it
     // happens). Custom handlers own their scale through the call
@@ -3221,6 +3536,22 @@ export class McpServer {
     try {
       const value = this.runTool(params.name, args, context, false);
       this.assertOutputConforms(params.name, value);
+      // Record before responding: the recorded snapshot is exactly
+      // what this response carries, and a retry after a lost
+      // response replays it instead of re-executing.
+      if (
+        idempotencyKey !== undefined &&
+        idempotencyScope !== undefined &&
+        reservationId !== undefined
+      ) {
+        this.idempotencyStore.complete(
+          idempotencyScope,
+          idempotencyKey,
+          reservationId,
+          value,
+        );
+        noteIdempotency({ idempotencyStatus: "executed" });
+      }
       if (progressToken !== undefined && isBuiltIn) {
         this.notifications.notifyProgress(
           progressToken,
@@ -3228,9 +3559,12 @@ export class McpServer {
           trace.meta,
         );
       }
-      return finish(result(id, toolSuccess(value, trace.meta)), "SUCCESS");
+      return finish(result(id, toolSuccess(value, resultMeta(false))), "SUCCESS");
     } catch (err) {
-      const mapped = this.mapToolError(err, toolName, trace.meta);
+      // Only success is recorded: a failed attempt releases its key
+      // so a corrected or later retry may execute.
+      releaseReservation();
+      const mapped = this.mapToolError(err, toolName, resultMeta(false));
       this.logToolFailure(toolName, mapped, trace.meta);
       return finish(this.failureResponse(id, mapped.outcome), mapped.auditOutcome, mapped.errorCode);
     } finally {

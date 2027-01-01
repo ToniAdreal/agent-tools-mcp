@@ -15,7 +15,9 @@
  * tool annotations through the client policy gate (read-only
  * auto-allow, destructive approval, undeclared tool untrusted) ->
  * W3C trace context propagation (child span in progress, result,
- * and audit; malformed context named, request still runs).
+ * and audit; malformed context named, request still runs) ->
+ * idempotency keys (retry replays the recorded result, key reuse
+ * with different arguments refused by name).
  * The demo client
  * declares all three client
  * capabilities, answers the server-initiated requests in-process,
@@ -448,3 +450,43 @@ send("escrow.quote with a malformed traceparent (named, still runs)", {
 });
 console.log("\n> trace audit records (traceId/spanId link the call into the caller trace)");
 for (const entry of server.auditEntries().slice(-2)) console.log(JSON.stringify(entry));
+
+// Idempotency keys: a retry with the same key and arguments
+// replays the recorded result instead of creating a second task;
+// the same key with different arguments is refused by name.
+send("task.create with an idempotency key", {
+  jsonrpc: "2.0",
+  id: 30,
+  method: "tools/call",
+  params: {
+    name: "task.create",
+    apiKey: "demo-key",
+    arguments: { title: "Charge once", amountCents: 4200 },
+    _meta: { idempotencyKey: "demo-charge-1" },
+  },
+});
+send("task.create retry, same key and arguments (replayed, no second task)", {
+  jsonrpc: "2.0",
+  id: 31,
+  method: "tools/call",
+  params: {
+    name: "task.create",
+    apiKey: "demo-key",
+    arguments: { title: "Charge once", amountCents: 4200 },
+    _meta: { idempotencyKey: "demo-charge-1" },
+  },
+});
+send("task.create, same key but different arguments (IDEMPOTENCY_KEY_REUSE)", {
+  jsonrpc: "2.0",
+  id: 32,
+  method: "tools/call",
+  params: {
+    name: "task.create",
+    apiKey: "demo-key",
+    arguments: { title: "Charge twice", amountCents: 4200 },
+    _meta: { idempotencyKey: "demo-charge-1" },
+  },
+});
+console.log(`\n> idempotency stats ${JSON.stringify(server.idempotencyStats())}`);
+console.log("> idempotency audit records (key fingerprint only, never the key)");
+for (const entry of server.auditEntries().slice(-3)) console.log(JSON.stringify(entry));
