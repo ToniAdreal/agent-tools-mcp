@@ -25,6 +25,8 @@ export {
   IDEMPOTENCY_KEY_REUSE_CODE,
   IDEMPOTENCY_STORE_FULL_CODE,
   INSUFFICIENT_SCOPE_CODE,
+  QUEUE_WAIT_TIMEOUT_CODE,
+  SERVER_OVERLOADED_CODE,
   LOGGING_UNAVAILABLE_CODE,
   TASK_CANCELLED_CODE,
   TASK_EXPIRED_CODE,
@@ -298,6 +300,27 @@ export type {
   MetricsSnapshot,
   ToolMetricsSnapshot,
 } from "./metrics.js";
+export {
+  BoundedInboundQueue,
+  BackpressureError,
+  DEFAULT_MAX_IN_FLIGHT,
+  DEFAULT_MAX_IN_FLIGHT_PER_PRINCIPAL,
+  DEFAULT_MAX_IN_FLIGHT_PER_TOOL,
+  DEFAULT_MAX_QUEUE_LENGTH,
+  DEFAULT_QUEUE_WAIT_TIMEOUT_MS,
+  DEFAULT_RETRY_AFTER_MS,
+  QUEUE_WAIT_CANCELLED,
+  QUEUE_WAIT_TIMEOUT,
+  SERVER_OVERLOADED,
+} from "./backpressure.js";
+export type {
+  Admission,
+  BackpressureErrorCode,
+  BackpressureLease,
+  BackpressureOptions,
+  BackpressureStats,
+  OverloadLimit,
+} from "./backpressure.js";
 export { AgentToolsEngine, EngineError, TASK_EVENTS, allowedEventsForState } from "./engine.js";
 export type { Task, TaskState, TaskEvent, EscrowQuote, SettlementStatus } from "./engine.js";
 

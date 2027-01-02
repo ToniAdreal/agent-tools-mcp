@@ -130,6 +130,24 @@
  * eviction. The store is process memory, not a distributed
  * exactly-once guarantee.
  *
+ * Bounded inbound queue (see `backpressure.ts`): executing tool
+ * calls hold a slot under global, per-tool, and per-principal
+ * in-flight caps, so one caller cannot occupy every slot. A
+ * synchronous call that finds no slot fails fast with
+ * `SERVER_OVERLOADED` (-32016) and a `retryAfterMs` hint; a
+ * task-augmented call may wait in a bounded queue (handle issued
+ * immediately, handler starts on promotion), and a wait that
+ * exceeds `queueWaitTimeoutMs` settles the task as
+ * `QUEUE_WAIT_TIMEOUT` (-32017) without the handler ever running.
+ * Cancelling or expiring a queued task releases its waiting
+ * position at once. Admission order is pinned: auth, declaration
+ * verdicts, idempotency, rate limit, then queue admission, then
+ * task-registry creation — a replay or a rate-limited call spends
+ * no slot, and an overloaded keyed call releases its idempotency
+ * reservation so the retry may execute. The queue is process
+ * memory, not distributed limiting. Pass `backpressure: false` to
+ * disable.
+ *
  * `completion/complete` prefix-completes prompt arguments and resource
  * template variables from declared candidate sets and existing
  * resource URI segments, capped with a `hasMore` flag.
@@ -294,6 +312,15 @@ import {
   type IdempotencyStats,
 } from "./idempotency.js";
 import {
+  BackpressureError,
+  BoundedInboundQueue,
+  QUEUE_WAIT_TIMEOUT,
+  SERVER_OVERLOADED,
+  type BackpressureLease,
+  type BackpressureOptions,
+  type BackpressureStats,
+} from "./backpressure.js";
+import {
   MetricsRegistry,
   type MetricsOptions,
   type MetricsSnapshot,
@@ -353,6 +380,12 @@ export const IDEMPOTENCY_STORE_FULL_CODE = -32015;
 
 /** JSON-RPC code when a genuine bearer token lacks a tool's required scope (HTTP 403). */
 export const INSUFFICIENT_SCOPE_CODE = -32012;
+
+/** JSON-RPC code when every execution slot and queue position is taken. */
+export const SERVER_OVERLOADED_CODE = -32016;
+
+/** JSON-RPC code when a queued task-augmented call waited too long for a slot. */
+export const QUEUE_WAIT_TIMEOUT_CODE = -32017;
 
 /**
  * Transport auth context for one request: the HTTP `Authorization`
@@ -723,6 +756,8 @@ function rpcError(
     wwwAuthenticate?: string;
     requiredScopes?: string[];
     missingScopes?: string[];
+    /** Saturated backpressure cap, on SERVER_OVERLOADED only. */
+    limit?: string;
   } = {},
 ): string {
   const data: Record<string, unknown> = { code: name };
@@ -732,6 +767,7 @@ function rpcError(
   if (extra.wwwAuthenticate !== undefined) data.wwwAuthenticate = extra.wwwAuthenticate;
   if (extra.requiredScopes !== undefined) data.requiredScopes = extra.requiredScopes;
   if (extra.missingScopes !== undefined) data.missingScopes = extra.missingScopes;
+  if (extra.limit !== undefined) data.limit = extra.limit;
   return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } });
 }
 
@@ -882,6 +918,13 @@ export interface McpServerOptions {
    * pass options to tune, or `false` to disable.
    */
   metrics?: MetricsOptions | false;
+  /**
+   * Bounded inbound queue caps (global / per-tool / per-principal
+   * in-flight, waiting-room length and wait timeout). Defaults:
+   * 64 / 32 / 32 in flight, 128 waiting, 5000ms wait, 1000ms retry
+   * hint. Pass `false` to disable backpressure entirely.
+   */
+  backpressure?: BackpressureOptions | false;
 }
 
 /** Runtime wiring for one working task, finalized exactly once. */
@@ -900,6 +943,8 @@ export class McpServer {
   readonly rateLimiter: TokenBucketRateLimiter | null;
   /** Metrics registry fed by every audit record; null when disabled. */
   readonly metrics: MetricsRegistry | null;
+  /** Bounded inbound queue guarding tool execution; null when disabled. */
+  readonly backpressure: BoundedInboundQueue | null;
   private readonly apiKey: string | undefined;
   private readonly oauth: OAuthResourceServer | null;
   private readonly now: () => number;
@@ -984,6 +1029,14 @@ export class McpServer {
         ? null
         : new TokenBucketRateLimiter({ ...(options.rateLimit ?? {}), now: this.now });
     this.metrics = options.metrics === false ? null : new MetricsRegistry(options.metrics ?? {});
+    this.backpressure =
+      options.backpressure === false
+        ? null
+        : new BoundedInboundQueue(options.backpressure ?? {});
+    if (this.metrics !== null && this.backpressure !== null) {
+      const queue = this.backpressure;
+      this.metrics.setBackpressureSource(() => queue.stats());
+    }
     this.oauth =
       options.oauth === undefined
         ? null
@@ -1031,6 +1084,14 @@ export class McpServer {
    */
   idempotencyStats(): IdempotencyStats {
     return this.idempotencyStore.stats();
+  }
+
+  /**
+   * Backpressure counters (in-flight, queue depth, refusals, wait
+   * timeouts, cancelled waiters), or null when disabled.
+   */
+  backpressureStats(): BackpressureStats | null {
+    return this.backpressure === null ? null : this.backpressure.stats();
   }
 
   /** Cancellation counters (in-flight / cancelled / ignored). */
@@ -3058,6 +3119,20 @@ export class McpServer {
     outcome: TaskOutcome;
     log?: { level: LogLevel; code: string };
   } {
+    if (err instanceof BackpressureError && err.code === QUEUE_WAIT_TIMEOUT) {
+      return {
+        auditOutcome: "RATE_LIMITED",
+        errorCode: QUEUE_WAIT_TIMEOUT,
+        outcome: {
+          kind: "error",
+          code: QUEUE_WAIT_TIMEOUT_CODE,
+          name: QUEUE_WAIT_TIMEOUT,
+          message: err.message,
+          category: "RATE_LIMITED",
+        },
+        log: { level: "warning", code: QUEUE_WAIT_TIMEOUT },
+      };
+    }
     if (err instanceof ParamError) {
       return {
         auditOutcome: "INVALID_ARGUMENTS",
@@ -3210,6 +3285,27 @@ export class McpServer {
     this.logToolFailure(toolName, mapped, meta);
     this.notifications.notifyTaskStatus(settled);
     this.finalizeTaskRuntime(taskId, mapped.auditOutcome, mapped.errorCode);
+  }
+
+  /** Render a SERVER_OVERLOADED admission refusal (audited RATE_LIMITED). */
+  private overloadedResponse(
+    id: JsonRpcId,
+    toolName: string,
+    limit: string,
+    retryAfterMs: number,
+    finish: (response: string, outcome: ToolCallOutcome, errorCode?: string) => string,
+  ): string {
+    return finish(
+      rpcError(
+        id,
+        SERVER_OVERLOADED_CODE,
+        SERVER_OVERLOADED,
+        `server overloaded: no execution slot for ${toolName} (${limit} cap saturated); retry after ${retryAfterMs}ms`,
+        { category: "RATE_LIMITED", retryAfterMs, limit },
+      ),
+      "RATE_LIMITED",
+      SERVER_OVERLOADED,
+    );
   }
 
   private callTool(id: JsonRpcId, params: unknown, authContext?: RequestAuthContext): string {
@@ -3475,11 +3571,38 @@ export class McpServer {
     };
 
     if (augmentation.task !== undefined) {
+      // Queue admission precedes registry creation (pinned order):
+      // a saturated server refuses by name with no handle issued and
+      // the idempotency reservation released, while an admitted or
+      // queued call gets its handle immediately and the handler
+      // starts only when a slot is granted.
+      const controller = new AbortController();
+      const admission = this.backpressure?.admit(params.name, callerScope(), {
+        signal: controller.signal,
+      });
+      if (admission?.kind === "rejected") {
+        releaseReservation();
+        return this.overloadedResponse(
+          id,
+          params.name,
+          admission.limit,
+          admission.retryAfterMs,
+          finish,
+        );
+      }
+      const abandonAdmission = (): void => {
+        if (admission?.kind === "acquired") admission.lease.release();
+        if (admission?.kind === "queued") {
+          admission.lease.catch(() => {});
+          controller.abort();
+        }
+      };
       this.sweepExpiredTasks();
       let task: McpTask;
       try {
         task = this.taskRegistry.create(params.name, augmentation.task.ttl);
       } catch (err) {
+        abandonAdmission();
         if (err instanceof TaskRegistryFullError) {
           releaseReservation();
           return finish(
@@ -3510,7 +3633,6 @@ export class McpServer {
         );
         noteIdempotency({ idempotencyStatus: "executed" });
       }
-      const controller = new AbortController();
       const meta = resultMeta(false);
       this.taskRuntimes.set(task.taskId, {
         controller,
@@ -3538,8 +3660,20 @@ export class McpServer {
         );
       }
       const name = params.name;
-      void Promise.resolve()
-        .then(() => this.runTool(name, args, context, true))
+      void (async (): Promise<unknown> => {
+        // A queued call holds its handle but not a slot: the
+        // handler runs only after promotion, a wait timeout or a
+        // cancellation rejects here and the handler never runs, and
+        // the slot is released exactly when execution settles.
+        let lease: BackpressureLease | undefined;
+        if (admission?.kind === "queued") lease = await admission.lease;
+        else if (admission?.kind === "acquired") lease = admission.lease;
+        try {
+          return await this.runTool(name, args, context, true);
+        } finally {
+          lease?.release();
+        }
+      })()
         .then(
           (value) =>
             this.settleTaskSuccess(task.taskId, name, isBuiltIn, progressToken, value, meta),
@@ -3554,6 +3688,23 @@ export class McpServer {
       });
     }
 
+    // Synchronous calls cannot block on the queue: a free slot or a
+    // named fail-fast refusal, never an unbounded wait.
+    const syncAdmission = this.backpressure?.admit(params.name, callerScope(), {
+      wait: false,
+    });
+    if (syncAdmission?.kind === "rejected") {
+      releaseReservation();
+      return this.overloadedResponse(
+        id,
+        params.name,
+        syncAdmission.limit,
+        syncAdmission.retryAfterMs,
+        finish,
+      );
+    }
+    const syncLease =
+      syncAdmission?.kind === "acquired" ? syncAdmission.lease : undefined;
     const controller = new AbortController();
     const abortKey = id !== null ? `${typeof id}:${String(id)}` : undefined;
     if (abortKey !== undefined) this.requestAbortControllers.set(abortKey, controller);
@@ -3611,6 +3762,7 @@ export class McpServer {
       this.logToolFailure(toolName, mapped, trace.meta);
       return finish(this.failureResponse(id, mapped.outcome), mapped.auditOutcome, mapped.errorCode);
     } finally {
+      syncLease?.release();
       if (abortKey !== undefined) this.requestAbortControllers.delete(abortKey);
       if (progressToken !== undefined) this.notifications.finishProgress(progressToken);
     }

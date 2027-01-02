@@ -37,6 +37,7 @@
  */
 
 import type { AuditAction, ToolCallAuditRecord, ToolCallOutcome } from "./audit.js";
+import type { BackpressureStats } from "./backpressure.js";
 
 export const METRICS_OVERFLOW_TOOL = "__overflow__";
 export const DEFAULT_METRICS_MAX_SERIES = 256;
@@ -205,6 +206,7 @@ export class MetricsRegistry {
   private readonly counters = new Map<string, CounterSeries>();
   private readonly histograms = new Map<string, HistogramSeries>();
   private overflowed = 0;
+  private backpressureSource: (() => BackpressureStats) | null = null;
 
   constructor(options: MetricsOptions = {}) {
     const maxSeries = options.maxSeries ?? DEFAULT_METRICS_MAX_SERIES;
@@ -257,6 +259,16 @@ export class MetricsRegistry {
 
   get overflowedObservations(): number {
     return this.overflowed;
+  }
+
+  /**
+   * Attach the bounded inbound queue whose depth and refusal
+   * counters join the Prometheus exposition as gauges/counters
+   * (no per-tool or per-principal labels, so cardinality stays
+   * fixed). Pass null to detach.
+   */
+  setBackpressureSource(source: (() => BackpressureStats) | null): void {
+    this.backpressureSource = source;
   }
 
   /** Classify one observation; exported for embedders mirroring the rule. */
@@ -506,6 +518,26 @@ export class MetricsRegistry {
       "# TYPE mcp_metrics_series gauge",
       `mcp_metrics_series ${this.seriesCount}`,
     );
+    if (this.backpressureSource !== null) {
+      const queue = this.backpressureSource();
+      lines.push(
+        "# HELP mcp_backpressure_in_flight Tool calls currently holding an execution slot.",
+        "# TYPE mcp_backpressure_in_flight gauge",
+        `mcp_backpressure_in_flight ${queue.inFlight}`,
+        "# HELP mcp_backpressure_queued Tool calls currently waiting for an execution slot.",
+        "# TYPE mcp_backpressure_queued gauge",
+        `mcp_backpressure_queued ${queue.queued}`,
+        "# HELP mcp_backpressure_rejected_total Tool calls refused with SERVER_OVERLOADED at admission.",
+        "# TYPE mcp_backpressure_rejected_total counter",
+        `mcp_backpressure_rejected_total ${queue.rejectedOverloaded}`,
+        "# HELP mcp_backpressure_wait_timeouts_total Queued tool calls that timed out waiting and never ran.",
+        "# TYPE mcp_backpressure_wait_timeouts_total counter",
+        `mcp_backpressure_wait_timeouts_total ${queue.waitTimeouts}`,
+        "# HELP mcp_backpressure_cancelled_waiters_total Queued tool calls cancelled while waiting.",
+        "# TYPE mcp_backpressure_cancelled_waiters_total counter",
+        `mcp_backpressure_cancelled_waiters_total ${queue.cancelledWaiters}`,
+      );
+    }
     return `${lines.join("\n")}\n`;
   }
 }
