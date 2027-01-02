@@ -283,6 +283,21 @@ export type {
   IdempotencyStats,
   IdempotencyStoreOptions,
 } from "./idempotency.js";
+export {
+  DEFAULT_LATENCY_BUCKETS_MS,
+  DEFAULT_METRICS_MAX_SERIES,
+  METRICS_OVERFLOW_TOOL,
+  MetricsError,
+  MetricsRegistry,
+} from "./metrics.js";
+export type {
+  CallKind,
+  MetricsErrorCode,
+  MetricsObservation,
+  MetricsOptions,
+  MetricsSnapshot,
+  ToolMetricsSnapshot,
+} from "./metrics.js";
 export { AgentToolsEngine, EngineError, TASK_EVENTS, allowedEventsForState } from "./engine.js";
 export type { Task, TaskState, TaskEvent, EscrowQuote, SettlementStatus } from "./engine.js";
 

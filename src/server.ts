@@ -167,6 +167,16 @@
  * token-bucket rate limiter before execution; an over-limit call is
  * rejected with `RATE_LIMITED` and never runs.
  *
+ * Metrics (see `metrics.ts`): every audit record also feeds an
+ * in-process metrics registry — per-tool call counters by outcome
+ * and kind (executed / replayed / cancelled) and a latency
+ * histogram that excludes idempotency replays — exportable as
+ * Prometheus text via `exportMetricsPrometheus()` for the embedder
+ * to serve from its own `/metrics` route. Label cardinality is
+ * bounded: only tool/action/outcome/kind by default, a hard series
+ * cap, and overflow folding into `__overflow__` instead of silent
+ * drops. Pass `metrics: false` to disable aggregation.
+ *
  * Error taxonomy: every failure is classified into one of five categories
  * (`AUTH_FAILED`, `UNKNOWN_TOOL`, `INVALID_ARGUMENTS`,
  * `TOOL_EXECUTION_FAILED`, `RATE_LIMITED`; see `TOOL_ERROR_TAXONOMY` in
@@ -283,6 +293,11 @@ import {
   parseIdempotencyKey,
   type IdempotencyStats,
 } from "./idempotency.js";
+import {
+  MetricsRegistry,
+  type MetricsOptions,
+  type MetricsSnapshot,
+} from "./metrics.js";
 import {
   TaskRegistry,
   TaskRegistryFullError,
@@ -861,6 +876,12 @@ export interface McpServerOptions {
    * Default 1000.
    */
   maxIdempotencyKeys?: number;
+  /**
+   * Metrics aggregation over audit records. Default on with the
+   * registry defaults (256-series cap, default latency buckets);
+   * pass options to tune, or `false` to disable.
+   */
+  metrics?: MetricsOptions | false;
 }
 
 /** Runtime wiring for one working task, finalized exactly once. */
@@ -877,6 +898,8 @@ export class McpServer {
   readonly engine: AgentToolsEngine;
   readonly auditLog: AuditLog;
   readonly rateLimiter: TokenBucketRateLimiter | null;
+  /** Metrics registry fed by every audit record; null when disabled. */
+  readonly metrics: MetricsRegistry | null;
   private readonly apiKey: string | undefined;
   private readonly oauth: OAuthResourceServer | null;
   private readonly now: () => number;
@@ -960,6 +983,7 @@ export class McpServer {
       options.rateLimit === false
         ? null
         : new TokenBucketRateLimiter({ ...(options.rateLimit ?? {}), now: this.now });
+    this.metrics = options.metrics === false ? null : new MetricsRegistry(options.metrics ?? {});
     this.oauth =
       options.oauth === undefined
         ? null
@@ -1281,6 +1305,23 @@ export class McpServer {
   /** The audit log as NDJSON (one JSON record per line). */
   exportAuditNdjson(): string {
     return this.auditLog.exportNdjson();
+  }
+
+  /**
+   * Aggregated per-tool metrics (calls, errors, error rate, latency
+   * histogram), or null when metrics are disabled.
+   */
+  metricsSnapshot(): MetricsSnapshot | null {
+    return this.metrics === null ? null : this.metrics.snapshot();
+  }
+
+  /**
+   * Prometheus text exposition of the metrics registry, ready for
+   * the embedder to serve from its own `/metrics` route. Empty
+   * string when metrics are disabled.
+   */
+  exportMetricsPrometheus(): string {
+    return this.metrics === null ? "" : this.metrics.exportPrometheus();
   }
 
   /** Handle one newline-delimited JSON-RPC message. Returns null for notifications. */
@@ -1619,7 +1660,7 @@ export class McpServer {
         ? `oauth-bearer:${fingerprintApiKey(`oauth:${authInfo.principal}`)}`
         : `api-key:${keyFingerprint}`;
     const finish = (response: string, outcome: ToolCallOutcome, errorCode?: string): string => {
-      this.auditLog.append({
+      const auditRecord = this.auditLog.append({
         at: new Date(startedAtMs).toISOString(),
         action,
         keyFingerprint,
@@ -1632,6 +1673,7 @@ export class McpServer {
         durationMs: Math.max(0, this.now() - startedAtMs),
         ...(errorCode !== undefined ? { errorCode } : {}),
       });
+      this.metrics?.observeAudit(auditRecord);
       // The audit ring just changed, so subscribed audit views are
       // stale. Notification carries the URI only; delivery failure
       // is counted by the hub and never affects this response.
@@ -2269,7 +2311,7 @@ export class McpServer {
     outcome: ToolCallOutcome,
     errorCode?: string,
   ): void {
-    this.auditLog.append({
+    const auditRecord = this.auditLog.append({
       at: new Date(startedAtMs).toISOString(),
       action,
       keyFingerprint: "none",
@@ -2279,6 +2321,7 @@ export class McpServer {
       durationMs: Math.max(0, this.now() - startedAtMs),
       ...(errorCode !== undefined ? { errorCode } : {}),
     });
+    this.metrics?.observeAudit(auditRecord);
   }
 
   private async requestClient(

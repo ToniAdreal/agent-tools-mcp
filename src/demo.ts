@@ -490,3 +490,13 @@ send("task.create, same key but different arguments (IDEMPOTENCY_KEY_REUSE)", {
 console.log(`\n> idempotency stats ${JSON.stringify(server.idempotencyStats())}`);
 console.log("> idempotency audit records (key fingerprint only, never the key)");
 for (const entry of server.auditEntries().slice(-3)) console.log(JSON.stringify(entry));
+
+// Metrics: the same audit stream aggregated per tool. The replayed
+// task.create above counts as kind="replayed" and stays out of the
+// latency histogram; exposition is Prometheus text for /metrics.
+console.log("\n> metrics snapshot (per-tool calls, error rate, latency)");
+console.log(JSON.stringify(server.metricsSnapshot()));
+console.log("> prometheus exposition (excerpt)");
+for (const line of server.exportMetricsPrometheus().split("\n")) {
+  if (line.includes('tool="task.create"') || line.startsWith("mcp_metrics")) console.log(line);
+}

@@ -2,7 +2,7 @@
   "bin": {
     "agent-tools-mcp": "dist/src/index.js"
   },
-  "description": "Zero-dependency MCP (Model Context Protocol) server over stdio exposing task-lifecycle and escrow tools, URI resources, and prompt templates with API-key and OAuth bearer authorization",
+  "description": "Zero-dependency MCP (Model Context Protocol) server over stdio exposing task-lifecycle and escrow tools, URI resources, and prompt templates with API-key and OAuth bearer authorization, with audit, rate limiting, and Prometheus metrics exposition",
   "devDependencies": {
     "@types/node": "^26.6.6",
     "typescript": "^7.0.2"
@@ -29,7 +29,10 @@
     "json-rpc",
     "typescript",
     "zero-dependency",
-    "oauth"
+    "oauth",
+    "observability",
+    "prometheus",
+    "metrics"
   ],
   "license": "MIT",
   "main": "dist/src/index.js",
